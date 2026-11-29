@@ -42,8 +42,16 @@ docker run -d --name ycashd-fast \
   ghcr.io/boyfromcave/ycashd@sha256:<digest>
 ```
 
-- **Pin by digest** (`@sha256:…`), as above. The tags (`ycash6-<commit>`, `ycash-dd-<commit>`) name
-  the source commit and the node line, but only a digest is immutable.
+- **Pin by digest** (`@sha256:…`), as above. The tags (`ycash6-<commit>`, `ycash-dd-<commit>`,
+  `ycash6-yugen-<commit>`) name the source commit and the node line, but only a digest is immutable.
+- **Yugen images** (`ycash6-yugen-…`, built from a commit on ycash6's `upgrade/yugen` or a
+  `v6.23.x` tag) also carry the four Yugen helpers next to `ycashd` (`yugen-leafverify`, `b2verify`,
+  `yugen-sendbuild`, `yewd-yugen`) and System B's verifying plan (`/usr/local/share/ycash/yugen-bplan`,
+  linked as `/usr/local/bin/yugen-bplan`, checked against the tree's `contrib/yugen-bplan/SHA256SUMS`;
+  about 6.9 GB). `ycashd` takes them as its defaults, so a node given a Yugen height
+  (`-nuparams=59474e30:<h>`) starts without `-yugenverifier`, `-yugenb2verify` or `-yugenbplan`
+  (the node's `doc/yugen-release.md`). Allow about 7 GB more disk and, for a node that verifies
+  bundles, about 10 GB of memory for `b2verify`.
 - `YCASHD_NETWORK` is `mainnet` (the default), `testnet` or `regtest`. With `testnet`,
   `YCASHD_TESTNET_PROFILE` is required: the node refuses to start without knowing which testnet.
 - **On a testnet, always pass `-maxtipage=999999999`** (as above; see "Keeping a quiet testnet

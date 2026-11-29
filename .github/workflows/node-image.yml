@@ -9,7 +9,12 @@
 #
 # AGENTS.md rule 5: the image is built from a workspace node tree (ycash6 or ycash-dd) at a pinned
 # commit, with that tree's own contrib/docker/ycashd/Dockerfile; no node source is copied here.
-# The commit must be on the tree's upgrade/vault (checked through the GitHub API before the build).
+# The commit must be on the tree's upgrade/vault or upgrade/yugen, or be the commit of a v6.23.x
+# tag (checked through the GitHub API before the build). A Yugen-line commit (upgrade/yugen or a
+# v6.23.x tag) is tagged <line>-yugen-<sha12>: its Dockerfile also builds the four Yugen helpers
+# (yugen-leafverify, b2verify, yugen-sendbuild, yewd-yugen) next to ycashd and adds System B's
+# verifying plan (about 6.9 GB, checked against the tree's contrib/yugen-bplan/SHA256SUMS), so the
+# image is about 7 GB larger and a node with a Yugen height starts without further options.
 #
 # linux/amd64 only: the Dockerfile runs the full depends build (zcutil/build.sh), 1-2 h natively on
 # a 4-core runner; under QEMU emulation an arm64 build would not fit the 6 h job limit. An arm64
@@ -27,7 +32,7 @@ on:
         options: [ycash6, ycash-dd]
         default: ycash6
       ref:
-        description: full 40-hex commit SHA on that repository's upgrade/vault
+        description: full 40-hex commit SHA on that repository's upgrade/vault or upgrade/yugen (or a v6.23.x tag's commit)
         type: string
         required: true
 permissions: {}
@@ -49,7 +54,7 @@ jobs:
       REF: ${{ inputs.ref }}
       REPO_OWNER: ${{ github.repository_owner }}
     steps:
-      - name: check the inputs and that the commit is on upgrade/vault
+      - name: check the inputs and that the commit is on upgrade/vault, upgrade/yugen or a v6.23.x tag
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,13 +63,28 @@ jobs:
           case "$LINE" in ycash6|ycash-dd) ;; *) echo "line: ycash6 or ycash-dd" >&2; exit 1 ;; esac
           echo "$REF" | grep -qxE '[0-9a-f]{40}' || { echo "ref must be a full 40-hex commit SHA" >&2; exit 1; }
           owner=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
-          # compare REF...upgrade/vault: "identical" or "ahead" means REF is an ancestor of the branch
-          status=$(gh api "repos/$owner/$LINE/compare/$REF...upgrade/vault" --jq .status)
-          case "$status" in identical|ahead) ;; *) echo "$REF is not on $owner/$LINE upgrade/vault ($status)" >&2; exit 1 ;; esac
+          # REF must be on $LINE's upgrade/vault or upgrade/yugen (compare REF...<branch>: "identical"
+          # or "ahead" means REF is an ancestor of the branch), or be the commit of a v6.23.x tag.
+          on_branch() { s=$(gh api "repos/$1/compare/$REF...$2" --jq .status 2>/dev/null) || return 1; [ "$s" = identical ] || [ "$s" = ahead ]; }
+          on_tag() {
+            gh api "repos/$1/git/matching-refs/tags/v6.23." --jq '.[] | .object.type + " " + .object.sha + " " + .ref' |
+              while read -r type sha ref; do
+                [ "$type" = tag ] && sha=$(gh api "repos/$1/git/tags/$sha" --jq .object.sha)
+                [ "$sha" = "$REF" ] && { echo "${ref#refs/tags/}"; break; }
+              done
+          }
+          via=
+          for b in upgrade/vault upgrade/yugen; do on_branch "$owner/$LINE" "$b" && { via=$b; break; }; done
+          [ -n "$via" ] || via=$(on_tag "$owner/$LINE") || true
+          [ -n "$via" ] || { echo "$REF is not on $owner/$LINE upgrade/vault or upgrade/yugen, nor a v6.23.x tag" >&2; exit 1; }
+          echo "accepted: $REF via $via"
+          # The Yugen line's images say so in the tag: they carry the Yugen helpers and System B's plan.
+          flavour=$LINE; case "$via" in upgrade/yugen|v6.23.*) flavour=$LINE-yugen ;; esac
           {
             echo "image=ghcr.io/$owner/ycashd"
-            echo "tag=ghcr.io/$owner/ycashd:$LINE-${REF:0:12}"
+            echo "tag=ghcr.io/$owner/ycashd:$flavour-${REF:0:12}"
             echo "repo=$owner/$LINE"
+            echo "via=$via"
           } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -105,6 +125,7 @@ jobs:
             org.opencontainers.image.licenses=MIT
             org.ycash.node.repository=https://github.com/${{ steps.meta.outputs.repo }}
             org.ycash.node.revision=${{ inputs.ref }}
+            org.ycash.node.ref=${{ steps.meta.outputs.via }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.meta.outputs.image }}
