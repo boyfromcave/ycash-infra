@@ -9,7 +9,7 @@
 # upgrade/vault.
 #
 # AGENTS.md rule 5: the image is built from the lightwalletd-dd tree at a pinned commit on its
-# upgrade/vault (checked through the GitHub API before the build), with its own Dockerfile
+# upgrade/vault or upgrade/yugen, or a v6.23.x tag's commit (checked through the GitHub API before the build), with its own Dockerfile
 # (images/README.md: the lightwalletd image is owned by its repository); nothing of it is copied here.
 # The package must be made public once (package settings) so the lightwallet host can pull it without
 # credentials. Deploys happen elsewhere (the lightwallet's `image` takes the printed digest); this job
@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: full 40-hex commit SHA on the lightwalletd repository's upgrade/vault
+        description: full 40-hex commit SHA on the lightwalletd repository's upgrade/vault or upgrade/yugen (or a v6.23.x tag's commit)
         type: string
         required: true
 permissions: {}
@@ -40,7 +40,7 @@ jobs:
       REF: ${{ inputs.ref }}
       REPO_OWNER: ${{ github.repository_owner }}
     steps:
-      - name: check the input and that the commit is on upgrade/vault
+      - name: check the input and that the commit is on upgrade/vault, upgrade/yugen or a v6.23.x tag
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,9 +48,21 @@ jobs:
           set -euo pipefail
           echo "$REF" | grep -qxE '[0-9a-f]{40}' || { echo "ref must be a full 40-hex commit SHA" >&2; exit 1; }
           owner=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
-          # compare REF...upgrade/vault: "identical" or "ahead" means REF is an ancestor of the branch
-          status=$(gh api "repos/$owner/lightwalletd/compare/$REF...upgrade/vault" --jq .status)
-          case "$status" in identical|ahead) ;; *) echo "$REF is not on $owner/lightwalletd upgrade/vault ($status)" >&2; exit 1 ;; esac
+          # REF must be on lightwalletd's upgrade/vault or upgrade/yugen (compare REF...<branch>: "identical"
+          # or "ahead" means REF is an ancestor of the branch), or be the commit of a v6.23.x tag.
+          on_branch() { s=$(gh api "repos/$1/compare/$REF...$2" --jq .status 2>/dev/null) || return 1; [ "$s" = identical ] || [ "$s" = ahead ]; }
+          on_tag() {
+            gh api "repos/$1/git/matching-refs/tags/v6.23." --jq '.[] | .object.type + " " + .object.sha + " " + .ref' |
+              while read -r type sha ref; do
+                [ "$type" = tag ] && sha=$(gh api "repos/$1/git/tags/$sha" --jq .object.sha)
+                [ "$sha" = "$REF" ] && { echo "${ref#refs/tags/}"; break; }
+              done
+          }
+          via=
+          for b in upgrade/vault upgrade/yugen; do on_branch "$owner/lightwalletd" "$b" && { via=$b; break; }; done
+          [ -n "$via" ] || via=$(on_tag "$owner/lightwalletd") || true
+          [ -n "$via" ] || { echo "$REF is not on $owner/lightwalletd upgrade/vault or upgrade/yugen, nor a v6.23.x tag" >&2; exit 1; }
+          echo "accepted: $REF via $via"
           {
             echo "image=ghcr.io/$owner/lightwalletd"
             echo "tag=ghcr.io/$owner/lightwalletd:${REF:0:12}"
