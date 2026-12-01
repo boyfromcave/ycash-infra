@@ -15,6 +15,8 @@
 | `ghcr.io/<owner>/ycash-miner` | `images/miner/Dockerfile` ([README](miner/README.md): the testnet GPU miner launcher, no miner binary: it downloads lolMiner at start and checks its pinned SHA-256; published by `miner-image.yml`) | `images/miner` |
 | `ycash/inzyght` | `images/inzyght/Dockerfile` ([README](inzyght/README.md): the Inzyght block explorer, cloned at one commit inside the build, with a few one-line build edits; for the explorer stack, `explorer/`). **Local builds only, never pushed**: Inzyght has no licence file yet | `images/inzyght` |
 | `ycash/value-pools` (`ghcr.io/<owner>/ycash-value-pools`) | `images/value-pools/Dockerfile` ([README](value-pools/README.md): the value-pools page of an explorer host, our own service beside Inzyght, Python's standard library; published by `value-pools-image.yml`) | `images/value-pools` |
+| `ghcr.io/<owner>/yugen-bundler` | `images/yugen-bundler/Dockerfile` (yugen-bundlerd, the Yugen bundling node, and b2verify, System B's verifier that every Yugen node mounts; both cloned at pinned public commits inside the build; `infra/testnet-seeds/README.md` "The Yugen hosts"; published by `yugen-bundler-image.yml`) | `images/yugen-bundler` |
+| `ghcr.io/<owner>/yugen-hostd` | `images/yugen-hostd/Dockerfile` (yugen-hostd, the Yugen mailbox / PIR host of lightwalletd-dd, cloned at one public commit inside the build; published by `yugen-hostd-image.yml`) | `images/yugen-hostd` |
 | `ycash/personas` | `images/personas/Dockerfile` | see the file |
 
 The node and lightwalletd images are owned by their repositories (rule 5 in AGENTS.md); this

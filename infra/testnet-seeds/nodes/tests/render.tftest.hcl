@@ -1053,3 +1053,303 @@ run "refuses_attestors_without_a_wallet" {
   }
   expect_failures = [var.networks]
 }
+
+# ---- Yugen (seedctl-yugen; README.md, "The Yugen hosts") -------------------------------------------
+
+run "yugen_bundler_host" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.60" }
+    }
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          bundler     = { hostname = "bundler.example.org", activation_height = 600000 }
+        }
+      }
+    }
+    yugen_bundler_auth = "prover:abcdefghijklmnopqrstuvwxyz0123"
+  }
+  assert {
+    condition     = endswith(jsondecode(base64decode(output.network_configs["yb-fast"])).extra_args, "-yugenb2verify=/opt/yugen/bin/b2verify -yugenbplan=/opt/yugen/bplan -disablewallet -rpcthreads=8 -rpcworkqueue=64")
+    error_message = "a bundler's node: the verifier and the plan, no wallet, more RPC threads"
+  }
+  assert {
+    condition = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).yugen.bundler) == jsonencode({
+      activation_height = 600000, auth = "prover:abcdefghijklmnopqrstuvwxyz0123", b2timeout_s = 600, b2workers = 0, hostname = "bundler.example.org",
+    max_bundle = 4, mem_limit_mb = 24576, network = 1, per_block = 4, port = 18240, sub_leaves = 4 })
+    error_message = "the bundler's config: its name, height, credential, the defaults, the testnet network byte"
+  }
+  assert {
+    condition     = jsonencode(sort([for r in aws_vpc_security_group_ingress_rule.yugen : "${r.from_port} ${r.cidr_ipv4}"])) == jsonencode(["443 0.0.0.0/0", "80 0.0.0.0/0"]) && length(aws_vpc_security_group_ingress_rule.p2p) == 1
+    error_message = "a bundler host: 443 and 80 for its proxy, and its node's P2P port"
+  }
+  assert {
+    condition     = output.yugens["yb-fast"].bundler == "https://bundler.example.org" && output.yugens["yb-fast"].host == null
+    error_message = "the bundler's URL is an output"
+  }
+}
+
+run "yugen_mailbox_host" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.61" }
+    }
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          host = {
+            hostname = "host0.example.org", id = "H0"
+            image    = "ghcr.io/example/yugen-hostd@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+            operator = { name = "Example operator", jurisdiction = "XX" }
+          }
+        }
+      }
+    }
+  }
+  assert {
+    condition     = endswith(jsondecode(base64decode(output.network_configs["yb-fast"])).extra_args, "-yugenbplan=/opt/yugen/bplan -disablewallet") && output.yugens["yb-fast"].host.hosts["seed-0"].id == "H0"
+    error_message = "a mailbox host's node: the verifier and the plan, no wallet"
+  }
+}
+
+run "refuses_a_bundler_without_auth" {
+  command = plan
+  variables {
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          bundler     = { hostname = "bundler.example.org", activation_height = 600000 }
+        }
+      }
+    }
+  }
+  expect_failures = [aws_security_group.seed]
+}
+
+run "refuses_a_placeholder_activation_height" {
+  command = plan
+  variables {
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          bundler     = { hostname = "bundler.example.org", activation_height = 0 }
+        }
+      }
+    }
+    yugen_bundler_auth = "prover:abcdefghijklmnopqrstuvwxyz0123"
+  }
+  expect_failures = [aws_security_group.seed]
+}
+
+run "refuses_a_bundler_and_a_host_together" {
+  command = plan
+  variables {
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          bundler     = { hostname = "bundler.example.org", activation_height = 600000 }
+          host        = { hostname = "host0.example.org", id = "H0", image = "ghcr.io/example/yugen-hostd@sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+        }
+      }
+    }
+    yugen_bundler_auth = "prover:abcdefghijklmnopqrstuvwxyz0123"
+  }
+  expect_failures = [var.networks]
+}
+
+run "yugen_mailbox_pair_in_one_root" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.62" }
+      "seed-1" = { allocation_id = "eipalloc-11111111111111111", public_ip = "192.0.2.63" }
+    }
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          host = {
+            image    = "ghcr.io/example/yugen-hostd@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+            per_seed = { "seed-0" = { hostname = "host0.example.org", id = "H0" }, "seed-1" = { hostname = "host1.example.org", id = "H1" } }
+          }
+        }
+      }
+    }
+  }
+  assert {
+    condition     = output.yugens["yb-fast"].host.hosts["seed-1"].url == "https://host1.example.org" && output.yugens["yb-fast"].host.hosts["seed-0"].id == "H0"
+    error_message = "a pair in one root: each seed its own name and id"
+  }
+}
+
+run "refuses_a_pair_missing_a_seed" {
+  command = plan
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.62" }
+      "seed-1" = { allocation_id = "eipalloc-11111111111111111", public_ip = "192.0.2.63" }
+    }
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          host = {
+            image    = "ghcr.io/example/yugen-hostd@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+            per_seed = { "seed-0" = { hostname = "host0.example.org", id = "H0" } }
+          }
+        }
+      }
+    }
+  }
+  expect_failures = [aws_security_group.seed]
+}
+
+# Shared nodes (README.md, "Shared nodes"): one seed of two runs the Yugen fast node, larger, with
+# its RPC and ZMQ open to peered VPCs; slow stays on both; the peering route joins the table.
+run "shared_node_on_one_seed" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.70" }
+      "seed-1" = { allocation_id = "eipalloc-11111111111111111", public_ip = "192.0.2.71" }
+    }
+    seed_sizes        = { "seed-0" = { instance_type = "t3a.xlarge", data_volume_size = 180 } }
+    rpc_serve_clients = { pool = "fastnet-pool:sharedsharedsharedshared01", h0 = "fastnet-h0:othersothersothersothers02" }
+    peer_routes       = { "10.78.0.0/16" = "pcx-0123456789abcdef0" }
+    networks = {
+      yb-fast = {
+        profile   = "fast"
+        seeds     = ["seed-0"]
+        insight   = true
+        rpc_serve = { cidrs = ["10.78.0.0/16", "10.81.0.0/16"], zmq = true }
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+        }
+      }
+      yb-slow = { profile = "slow" }
+    }
+  }
+  assert {
+    condition     = aws_instance.seed["seed-0"].instance_type == "t3a.xlarge" && aws_instance.seed["seed-1"].instance_type == "t3a.medium" && aws_ebs_volume.data["seed-0"].size == 180 && aws_ebs_volume.data["seed-1"].size == 80
+    error_message = "seed_sizes: the one seed larger, the other as var.instance_type and var.data_volume_size"
+  }
+  assert {
+    condition     = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).hosts) == jsonencode(["seed-0"]) && jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).peers) == jsonencode(["192.0.2.70:18833"]) && !can(jsondecode(base64decode(output.network_configs["yb-slow"])).hosts)
+    error_message = "seeds: fast on seed-0 only, its peers that host only; slow everywhere (no hosts field)"
+  }
+  assert {
+    condition     = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).rpc_serve.clients) == jsonencode([{ name = "h0", password = "othersothersothersothers02", user = "fastnet-h0" }, { name = "pool", password = "sharedsharedsharedshared01", user = "fastnet-pool" }]) && jsondecode(base64decode(output.network_configs["yb-fast"])).zmq_port == 28332
+    error_message = "rpc_serve: one login per client, split from rpc_serve_clients, ZMQ on its default port"
+  }
+  assert {
+    condition     = jsonencode(sort([for r in aws_vpc_security_group_ingress_rule.rpc_serve : "${r.from_port} ${r.cidr_ipv4}"])) == jsonencode(["18832 10.78.0.0/16", "18832 10.81.0.0/16", "28332 10.78.0.0/16", "28332 10.81.0.0/16"])
+    error_message = "the RPC and ZMQ ports open to the peered CIDRs only"
+  }
+  assert {
+    condition     = length([for r in aws_route_table.public.route : r if r.cidr_block == "10.78.0.0/16" && r.vpc_peering_connection_id == "pcx-0123456789abcdef0"]) == 1
+    error_message = "peer_routes: the route to the peered VPC in the table"
+  }
+}
+
+run "remote_node_clients" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.72" }
+      "seed-1" = { allocation_id = "eipalloc-11111111111111111", public_ip = "192.0.2.73" }
+    }
+    node_remote_auth_per_seed = { "seed-0" = "fastnet-h0:othersothersothersothers02", "seed-1" = "fastnet-h1:thirdsthirdsthirdsthirds03" }
+    networks = {
+      yb-fast = {
+        profile     = "fast"
+        node_remote = { per_seed = { "seed-0" = "10.77.0.5", "seed-1" = "10.82.0.5" }, relay_image = "docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777" }
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          host = {
+            image    = "ghcr.io/example/yugen-hostd@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+            per_seed = { "seed-0" = { hostname = "host0.example.org", id = "H0" }, "seed-1" = { hostname = "host1.example.org", id = "H1" } }
+          }
+        }
+      }
+    }
+  }
+  assert {
+    condition     = jsondecode(base64decode(output.network_configs["yb-fast"])).node_remote.per_seed["seed-1"] == "10.82.0.5" && jsondecode(base64decode(output.network_configs["yb-fast"])).node_remote.rpc_port == 18832 && jsondecode(base64decode(output.network_configs["yb-fast"])).prefix == null
+    error_message = "node_remote: each host its node, the profile's RPC port, no prefix"
+  }
+  assert {
+    condition     = jsondecode(base64decode(output.network_configs["yb-fast"])).node_remote.auth_per_seed["seed-1"].user == "fastnet-h1" && jsondecode(base64decode(output.network_configs["yb-fast"])).node_remote.user == ""
+    error_message = "node_remote_auth_per_seed: each host its own login"
+  }
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.p2p) == 0 && length(aws_vpc_security_group_ingress_rule.rpc_serve) == 0
+    error_message = "a host on a remote node opens no P2P and no RPC port"
+  }
+}
+
+run "refuses_a_public_rpc_serve" {
+  command = plan
+  variables {
+    rpc_serve_clients = { pool = "fastnet-pool:sharedsharedsharedshared01" }
+    networks = {
+      yb-fast = { profile = "fast", rpc_serve = { cidrs = ["0.0.0.0/0"] } }
+    }
+  }
+  expect_failures = [var.networks]
+}
+
+run "refuses_rpc_serve_without_auth" {
+  command = plan
+  variables {
+    networks = {
+      yb-fast = { profile = "fast", rpc_serve = { cidrs = ["10.78.0.0/16"] } }
+    }
+  }
+  expect_failures = [aws_security_group.seed]
+}
+
+run "refuses_a_client_named_seed" {
+  command = plan
+  variables {
+    rpc_serve_clients = { pool = "seed:sharedsharedsharedshared01" }
+  }
+  expect_failures = [var.rpc_serve_clients]
+}
+
+run "refuses_a_placeholder_relay" {
+  command = plan
+  variables {
+    node_remote_auth = "shared:sharedsharedsharedshared01"
+    networks = {
+      yb-fast = { profile = "fast", node_remote = { host = "10.77.0.5", relay_image = "docker.io/envoyproxy/envoy@sha256:0000000000000000000000000000000000000000000000000000000000000000" } }
+    }
+  }
+  expect_failures = [aws_security_group.seed]
+}

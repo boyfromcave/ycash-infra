@@ -474,6 +474,12 @@ render_x402() { # net file loadblock-flags
   else
     mn=$'\n'"    volumes: [\"$N:/var/lib/ycash\"]"
   fi
+  # with node_remote, the relay to the shared node in the node's place (seedctl relay_service)
+  if nr_of "$f"; then
+    { printf 'name: ycash-%s\nservices:\n' "$net"; relay_service "$net" "$f" "    networks:
+      backend: { ipv4_address: \"$X4_BACKEND.11\" }
+      edge: {}"; } > "$R/compose.yaml"
+  else
   cat > "$R/compose.yaml" <<YAML
 name: ycash-$net
 services:
@@ -495,6 +501,7 @@ services:
     stop_grace_period: 180s
     logging: { driver: json-file, options: { max-size: 50m, max-file: "4" } }
 YAML
+  fi
   if [ -z "$importing" ]; then
     cat >> "$R/compose.yaml" <<YAML
   facilitator:
@@ -642,7 +649,11 @@ x402_backup() { # net
   if [ ! -e "$f" ] || ! x4_of "$f"; then die "$1 has no x402 on this host"; fi
   name="faucet$(date -u +%Y%m%d%H%M%S)"
   out=$(cli "$1" z_exportwallet "$name" 2>&1) || die "$1: z_exportwallet failed: $out"
-  echo "the faucet wallet's export: $D/$1/node/export/$name (read it as root in an SSM session; delete it once copied)"
+  if nr_of "$f"; then
+    echo "the faucet wallet's export, on the shared node's host ($(nr_host "$f")): its NET/node/export/$name (read it as root in an SSM session there; delete it once copied)"
+  else
+    echo "the faucet wallet's export: $D/$1/node/export/$name (read it as root in an SSM session; delete it once copied)"
+  fi
 }
 
 # One HTTP request through the TLS proxy, as a client makes it: its status code, or "none" (no

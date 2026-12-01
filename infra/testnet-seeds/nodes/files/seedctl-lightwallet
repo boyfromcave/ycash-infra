@@ -210,6 +210,12 @@ render_lightwallet() { # net file loadblock-flags
   install_conf "$net" lwproxy "$R/Caddyfile.new" "$R/Caddyfile"   # read at start only (install_conf)
   lightwallet_envoy "$f" > "$R/envoy.yaml.new"
   chmod 0644 "$R/envoy.yaml.new"; install_conf "$net" grpcweb "$R/envoy.yaml.new" "$R/envoy.yaml"
+  # with node_remote, the relay to the shared node in the node's place (seedctl relay_service)
+  if nr_of "$f"; then
+    { printf 'name: ycash-%s\nservices:\n' "$net"; relay_service "$net" "$f" "    networks:
+      backend: { ipv4_address: \"$LW_BACKEND.11\" }
+      edge: {}"; } > "$R/compose.yaml"
+  else
   cat > "$R/compose.yaml" <<YAML
 name: ycash-$net
 services:
@@ -232,6 +238,7 @@ services:
     stop_grace_period: 180s
     logging: { driver: json-file, options: { max-size: 50m, max-file: "4" } }
 YAML
+  fi
   if [ -z "$importing" ]; then
     dep=$'\n    depends_on: { lightwalletd: { condition: service_started } }'
     cat >> "$R/compose.yaml" <<YAML

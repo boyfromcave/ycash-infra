@@ -7,7 +7,8 @@
 # network no longer configured, boot re-rendering from the applied configs, and the refusals; then a
 # pool beside a node (single payout, per miner, paced and with quotes), an explorer (insight, ZMQ, PostgreSQL, Inzyght built on the host, proxy; a
 # failed build; install-files refusals), a detached run (and one still holding the lock; status
-# before the first applied.json), and a host without the prefix tools.
+# before the first applied.json), shared nodes (rpc_serve, node_remote, hosts), and a host without
+# the prefix tools.
 # Run: infra/testnet-seeds/nodes/tests/seedctl.sh   (make seeds-validate runs it)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -119,6 +120,16 @@ cat > "$T/bin/curl" <<'EOF'
 #!/bin/bash
 echo "curl $*" >> "$LOG"
 case "$*" in
+  # a JSON-RPC call to a remote node (seedctl rcli, node_remote): the credential comes on stdin (-K -)
+  *'"id":"seedctl"'*)
+    cat > "$LOG.curlin"
+    case "$*" in
+      *'"method":"getblockcount"'*) echo "{\"result\":$FAKE_HEIGHT,\"error\":null}" ;;
+      *'"method":"getblockchaininfo"'*) echo "{\"result\":{\"chain\":\"test\",\"blocks\":$FAKE_HEIGHT,\"headers\":$FAKE_HEIGHT,\"verificationprogress\":1},\"error\":null}" ;;
+      *'"method":"getpeerinfo"'*) echo '{"result":[{"inbound":true},{"inbound":false},{"inbound":false}],"error":null}' ;;
+      *'"method":"getconnectioncount"'*) echo '{"result":3,"error":null}' ;;
+      *) echo '{"result":null,"error":{"code":-32601,"message":"Method not found"}}' ;;
+    esac; exit 0 ;;
   *api/v1/version*) echo 200; exit 0 ;;
   # a gRPC GetLightdInfo through the lightwallet's proxy (lw_probe): FAKE_LW ok (native: grpc-status
   # in the HTTP/2 trailers, which curl writes with the headers; gRPC-web: in the body's trailer
@@ -851,6 +862,75 @@ rm -rf "$D/yb-fast" "$O/net/yb-fast"; : > "$LOG"
 ! grep -q 'ycashd' "$c" && grep -q 'container_name: attest-3-yb-fast' "$c" && ! grep -q 'attsub' "$c" && grep -qF 'endpoints = ["https://lw-a.example.org", "https://lw-b.example.org:9067"]' "$D/yb-fast/attest/seat-3.toml" && ! grep -q rpc_password "$D/yb-fast/attest/seat-3.toml" && grep -q 'docker run --rm --network none' "$LOG" || fail "a light seat host: the agents alone, the [backend] table, the image checked first: $(cat "$c")"
 ok "the lightwalletd backend: no node, the agents alone with [backend] (the image's check-config runs first)"
 rm -rf "$D/yb-fast" "$O/net/yb-fast"
+
+# 16. shared nodes (README "Shared nodes"): a node with rpc_serve (RPC and ZMQ on the private address
+#     for the peered CIDRs, the configured credential); a pool and a lightwallet on a remote node
+#     (node_remote: the relay in the node's place, no chain, RPC calls over HTTP with the credential on
+#     stdin); a network whose hosts leave this one out is stopped and kept out of boot
+rm -rf "$D/yb-fast" "$O/net/yb-fast"; : > "$LOG"
+echo 'PRIVATE_IP=10.77.0.5' >> "$O/seed.env"
+PW=sharedsharedsharedshared01
+PW2=othersothersothersothers02
+SRV=$(conf yb-fast fast 18833 18832 f77962d3 | jq -c --arg pw "$PW" --arg pw2 "$PW2" '.prefix = null | .zmq_port = 28332 | .rpc_serve = {cidrs: ["10.78.0.0/16", "10.79.0.0/16"], zmq: true, clients: [{name: "pool", user: "shared", password: $pw}, {name: "h0", user: "h0", password: $pw2}]}' | b64)
+# an older config's shared credential in rpc.env is replaced by the node's own
+(umask 077; mkdir -p "$D/yb-fast"; printf 'YCASHD_RPC_USER=shared\nYCASHD_RPC_PASSWORD=%s\n' "$PW" > "$D/yb-fast/rpc.env")
+"$SEEDCTL" apply yb-fast "$SRV" 2>"$T/err" || { cat "$T/err"; fail "apply a shared node"; }
+e="$O/net/yb-fast/node.env"; ra="$D/yb-fast/rpcauth.env"
+salt=$(printf 'rpcauth:yb-fast:shared' | openssl dgst -sha256 -r | cut -c1-32)
+mac=$(printf '%s' "$PW" | openssl dgst -sha256 -hmac "$salt" -r | cut -d' ' -f1)
+grep -qx 'YCASHD_RPC_ALLOWIP=127.0.0.1 10.78.0.0/16 10.79.0.0/16' "$e" && grep -qx 'YCASHD_RPC_BIND=127.0.0.1' "$e" && grep -q -- ' -rpcbind=10.77.0.5 ' "$e" \
+  && grep -q -- '-zmqpubhashblock=tcp://10.77.0.5:28332' "$e" && grep -qx 'YCASHD_RPC_USER=seed' "$D/yb-fast/rpc.env" && ! grep -qF -- "$PW" "$D/yb-fast/rpc.env" \
+  && grep -qxF "YCASHD_CONF_EXTRA='rpcauth=shared:$salt\$$mac" "$ra" && grep -q '^rpcauth=h0:[0-9a-f]\{32\}\$[0-9a-f]\{64\}.$' "$ra" && ! grep -qF -e "$PW" -e "$PW2" "$ra" \
+  && grep -qF "$ra" "$O/net/yb-fast/compose.yaml" && [ "$(stat -c %a "$ra")" = 600 ] \
+  && [ "$(stat -c %a "$D/yb-fast/rpc.env")" = 600 ] && [ "$(stat -c %a "$D/yb-fast/applied.json")" = 600 ] || fail "a shared node: RPC and ZMQ on the private address for the peered CIDRs, its own credential, one rpcauth login per client: $(cat "$e" "$ra")"
+# revoking one client: its entry removed, the other's line unchanged
+h0=$(grep '^rpcauth=h0:' "$ra")
+"$SEEDCTL" apply yb-fast "$(echo "$SRV" | base64 -d | jq -c '.rpc_serve.clients |= map(select(.name != "pool"))' | b64)" 2>/dev/null || fail "apply a shared node without one client"
+! grep -q 'rpcauth=shared:' "$ra" && grep -qxF "YCASHD_CONF_EXTRA='$h0" "$ra" || fail "revoking one client: its login gone, the other kept: $(cat "$ra")"
+for bad in '.rpc_serve.cidrs = ["0.0.0.0/0"]' '.rpc_serve.cidrs = ["203.0.113.0/24"]' '.rpc_serve.clients[0].password = "short"' '.rpc_serve.clients[0].user = "a b"' '.rpc_serve.clients[0].user = "seed"' '.rpc_serve.clients[1].user = "shared"' '.rpc_serve.clients = []'; do
+  if "$SEEDCTL" apply yb-fast "$(echo "$SRV" | base64 -d | jq -c "$bad" | b64)" 2>/dev/null; then fail "rpc_serve accepted $bad"; fi
+done
+ok "rpc_serve: RPC bound to the private address too, admitted from the peered CIDRs only, ZMQ there, one rpcauth login per client (one revoked alone); public ranges refused"
+
+rm -rf "$D/yb-fast" "$O/net/yb-fast"; : > "$LOG"
+RELAY="docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777"
+RPOOL=$(echo "$POOLED" | base64 -d | jq -c --arg pw "$PW" --arg r "$RELAY" '.prefix = null | .node_remote = {host: "10.77.0.5", rpc_port: 18832, relay_image: $r, user: "shared", password: $pw}' | b64)
+"$SEEDCTL" apply yb-fast "$RPOOL" 2>"$T/err" || { cat "$T/err"; fail "apply a pool on a remote node"; }
+c="$O/net/yb-fast/compose.yaml"; ry="$O/net/yb-fast/relay.yaml"
+grep -q "image: $RELAY" "$c" && grep -q 'container_name: ycashd-yb-fast' "$c" && grep -q 'network_mode: host' "$c" && ! grep -q 'ghcr.io/example/ycashd' "$c" && ! grep -q '/var/lib/ycash' "$c" \
+  && grep -q 'container_name: yolo-yb-fast' "$c" && [ ! -e "$O/net/yb-fast/node.env" ] && [ ! -e "$D/yb-fast/node/prefix" ] && ! grep -q '^restore ' "$LOG" || fail "a remote pool: the relay in the node's place, yolo, no chain: $(cat "$c")"
+grep -q 'address: "127.0.0.1", port_value: 18832' "$ry" && grep -q 'address: "10.77.0.5", port_value: 18832' "$ry" && ! grep -q zmq "$ry" && grep -qx 'rpcconnect=127.0.0.1' "$D/yb-fast/pool.conf" && grep -qx "rpcpassword=$PW" "$D/yb-fast/pool.conf" \
+  && grep -qx 'iptables -I OUTPUT 1 -d 169.254.169.254/32 -m owner --uid-owner 2013 -j REJECT' "$LOG" || fail "the relay on loopback to the remote node, yolo on it with the shared credential: $(cat "$ry")"
+s=$("$SEEDCTL" status yb-fast)
+[ "$(echo "$s" | jq -c '[.blocks, .peers, .inbound]')" = '[600000,3,1]' ] && echo "$s" | jq -e '.image | startswith("relay to 10.77.0.5")' >/dev/null || fail "status through the remote node: $s"
+grep -q 'http://10.77.0.5:18832/' "$LOG" && ! grep -q -- "$PW" "$LOG" && grep -qF "user = \"shared:$PW\"" "$LOG.curlin" || fail "RPC calls go to the remote node, the credential on curl's stdin only"
+for bad in '.node_remote.host = "203.0.113.5"' '.node_remote.relay_image = "envoy:latest"' '.node_remote.password = "x"'; do
+  if "$SEEDCTL" apply yb-fast "$(echo "$RPOOL" | base64 -d | jq -c "$bad" | b64)" 2>/dev/null; then fail "node_remote accepted $bad"; fi
+done
+ok "node_remote: the pool on the relay (loopback) to the remote node; no chain or prefix; status and calls over the private network; bad values refused"
+# a host's own login on its remote node (auth_per_seed, a Yugen mailbox pair)
+"$SEEDCTL" apply yb-fast "$(echo "$RPOOL" | base64 -d | jq -c --arg s seed-0 --arg pw "$PW2" '.node_remote.user = "" | .node_remote.password = "" | .node_remote.auth_per_seed = {($s): {user: "h0", password: $pw}}' | b64)" 2>/dev/null || fail "apply with a per-host login"
+grep -qx 'YCASHD_RPC_USER=h0' "$D/yb-fast/rpc.env" && grep -qx "rpcpassword=$PW2" "$D/yb-fast/pool.conf" || fail "auth_per_seed: this host's own login"
+if "$SEEDCTL" apply yb-fast "$(echo "$RPOOL" | base64 -d | jq -c --arg pw "$PW2" '.node_remote.user = "" | .node_remote.password = "" | .node_remote.auth_per_seed = {"other-host": {user: "h1", password: $pw}}' | b64)" 2>/dev/null; then fail "applied with no login for this host"; fi
+"$SEEDCTL" apply yb-fast "$RPOOL" 2>/dev/null || fail "re-apply the pool on a remote node"
+ok "node_remote: a host's own login (auth_per_seed); no login for this host refused"
+
+# the hosts list: a network applied here, then configured for other hosts only
+OTHER=$(echo "$RPOOL" | base64 -d | jq -c '.hosts = ["seed-1"]' | b64)
+"$SEEDCTL" apply yb-fast "$OTHER" 2>/dev/null || fail "apply a network for another host"
+[ ! -e "$D/yb-fast/applied.json" ] && [ -e "$D/yb-fast/left.json" ] && grep -q '^down ycash-yb-fast' "$LOG" || fail "a network for other hosts: stopped, out of boot"
+ok "hosts: a network for other hosts only is stopped here, its data kept, out of boot"
+rm -rf "$D/yb-fast" "$O/net/yb-fast"; : > "$LOG"
+
+RLW=$(echo "$LWC" | jq -c --arg pw "$PW" --arg r "$RELAY" '.prefix = null | .node_remote = {host: "10.77.0.6", rpc_port: 18832, relay_image: $r, user: "shared", password: $pw}' | b64)
+"$SEEDCTL" install-files "$T/hfl.json" 2>/dev/null || fail "install-files: seedctl-lightwallet"
+"$SEEDCTL" apply yb-fast "$RLW" 2>"$T/err" || { cat "$T/err"; fail "apply a lightwallet on a remote node"; }
+grep -q "image: $RELAY" "$c" && grep -q 'ipv4_address: "172.31.252.11"' "$c" && ! grep -q 'network_mode: host' "$c" && grep -q 'container_name: lightwalletd-yb-fast' "$c" \
+  && grep -q 'address: "0.0.0.0", port_value: 18832' "$ry" && grep -q 'address: "10.77.0.6", port_value: 18832' "$ry" && grep -qx 'rpcbind=172.31.252.11' "$D/yb-fast/lightwallet/lightwalletd.conf" \
+  && grep -qx "rpcpassword=$PW" "$D/yb-fast/lightwallet/lightwalletd.conf" || fail "a remote lightwallet: the relay at the node's backend address, lightwalletd at once: $(cat "$c")"
+ok "node_remote: a lightwallet's relay on its backend network at the node's address; lightwalletd starts at once (no import)"
+rm -rf "$D/yb-fast" "$O/net/yb-fast"
+grep -v '^PRIVATE_IP=' "$O/seed.env" > "$O/seed.env.new"; mv -f "$O/seed.env.new" "$O/seed.env"
 
 # 13. a host without the prefix tools (an instance made by this module revision, its root without
 #     the host_files output): an empty datadir refuses at once, nothing is fetched

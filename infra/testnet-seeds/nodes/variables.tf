@@ -201,6 +201,42 @@ variable "networks" {
     feeds the topic into this host's node, so its pool holds every seat's statements (the
     monitoring view: seedctl status `attestors`); `mem_limit_mb` (default 128) each agent's memory
     limit. On a testnet profile only, never beside a pool, an explorer, a lightwallet or an x402.
+    `yugen` (default none) makes the node a Yugen node and, optionally, runs a Yugen service beside it
+    (README.md, "The Yugen hosts"). With a Yugen height (release 6.23 on testnet-yb-fast) ycashd
+    needs System B's verifier and its verifying plan at startup (-yugenb2verify, -yugenbplan): the
+    verifier `b2verify` is taken from `tools_image` (ycash-infra yugen-bundler-image.yml, by digest),
+    the plan is fetched from `bplan.base_url` and checked against the pinned sha256 of its SHA256SUMS
+    (`bplan.sums_sha256`), every file against that list; both reach the node read-only. `bundler`
+    runs yugen-bundlerd (the bundling node, from the same `tools_image`) on the node's RPC: its
+    JSON-RPC on 127.0.0.1:`port`, published by a TLS proxy (Caddy, `proxy_image`) at `hostname`
+    (an A record for the host's address, Let's Encrypt over HTTP-01), basic auth required
+    (var.yugen_bundler_auth). `activation_height` is the network's Yugen height (the release's; 0 is
+    the placeholder, which no plan accepts); `max_bundle`, `sub_leaves`, `per_block` are its bundle
+    shape, `b2workers` its System B verifiers at once (each about 5-10 GB of memory; 0 = as memory
+    allows), `b2timeout_s` a verification's deadline. `host` runs yugen-hostd (the Yugen mailbox /
+    PIR host of lightwalletd-dd, `image`, by digest: yugen-hostd-image.yml) as host `id` (a pair in
+    one root: `per_seed`, each seed key's own `hostname` and `id`), on the
+    node's RPC, its JSON-RPC on 127.0.0.1:`port`, published by the TLS proxy at `hostname`; the
+    host's queries.log holds method names only (debug logging is never enabled here); `operator` is
+    the M-4 metadata it publishes (name, jurisdiction, contact; public). A host is one of a pair:
+    run the second on another host (another root or another region), never beside the first. A
+    `yugen` with a bundler or a host owns the host's HTTPS port: never beside an explorer, a
+    lightwallet or an x402, and never both a bundler and a host on one network. (A plain `yugen`, the
+    node alone, is not yet allowed beside a pool, an explorer, a lightwallet, an x402 or attestors:
+    their renders do not mount the verifier; README.md, "The Yugen hosts", "Open".)
+    `seeds` (default all) names the hosts of this root that run the network; the others leave it
+    out (a host that applied it before stops it and keeps its data) and the fixed peers list only
+    these. `rpc_serve` (default none) opens the node's RPC to other hosts on a private network
+    (README.md, "Shared nodes"): ycashd binds it to the host's private address as well as loopback,
+    admits only `cidrs` (peered VPCs: never a public range), and the security group opens the RPC
+    port (and with `zmq`, the ZMQ port, whose publisher then binds the private address) to `cidrs`
+    only; each client logs in with its own credential (var.rpc_serve_clients, rpcauth on the node).
+    `node_remote` (default none) runs the network's services without a node of their own, on the
+    node of another host (one that has `rpc_serve`): `host` (or, per host of this root, `per_seed`)
+    is that node's private address, its RPC port the profile's, its ZMQ port `zmq_port` when set
+    (the explorer's); a TCP relay (Envoy, `relay_image`, by digest) takes the node's place in the
+    services' network, so they reach it at the address they always used, and the credential is
+    var.node_remote_auth (or, per host, var.node_remote_auth_per_seed). No chain, no prefix and no P2P port on such a host.
   EOT
   type = map(object({
     profile    = string
@@ -208,6 +244,17 @@ variable "networks" {
     image      = optional(string)
     bootstrap  = optional(bool, true)
     extra_args = optional(string, "")
+    seeds      = optional(list(string))
+    rpc_serve = optional(object({
+      cidrs = list(string)
+      zmq   = optional(bool, false)
+    }))
+    node_remote = optional(object({
+      host        = optional(string, "")
+      per_seed    = optional(map(string), {})
+      zmq_port    = optional(number)
+      relay_image = string
+    }))
     pool = optional(object({
       image       = string
       payout      = string
@@ -305,6 +352,43 @@ variable "networks" {
         confirmations   = optional(number, -1)    # the mempool, as the transparent routes
         max_outstanding = optional(number, 1000)
         note_wait_ms    = optional(number, 30000)
+      }))
+    }))
+    yugen = optional(object({
+      tools_image = string
+      bplan = object({
+        base_url    = string
+        sums_sha256 = string
+      })
+      proxy_image = optional(string, "")
+      bundler = optional(object({
+        hostname          = string
+        activation_height = number
+        port              = optional(number, 18240)
+        max_bundle        = optional(number, 4)
+        sub_leaves        = optional(number, 4)
+        per_block         = optional(number, 4)
+        b2workers         = optional(number, 0)
+        b2timeout_s       = optional(number, 600)
+        mem_limit_mb      = optional(number, 24576)
+      }))
+      host = optional(object({
+        image = string
+        # one host per seed key of this root, each its own public name and host id (a pair of hosts
+        # in one root: seed-0 = H0, seed-1 = H1); `hostname` and `id` instead for a root of one host
+        per_seed = optional(map(object({
+          hostname = string
+          id       = string
+        })), {})
+        hostname     = optional(string, "")
+        id           = optional(string, "")
+        port         = optional(number, 19501)
+        mem_limit_mb = optional(number, 1024)
+        operator = optional(object({
+          name         = string
+          jurisdiction = optional(string, "")
+          contact      = optional(string, "")
+        }))
       }))
     }))
     attestors = optional(object({
@@ -486,8 +570,69 @@ variable "networks" {
     error_message = "networks: attestors on a testnet profile only, never beside a pool, an explorer, a lightwallet or an x402; image pinned by digest; backend node or lightwalletd; seats: at most 15, each seq a whole number 0-65535 and memberkey a compressed public key (66 hex), no seq or key twice; lightwalletd: exactly two different https://host[:port] endpoints with backend lightwalletd, none otherwise; every_blocks 1-1000, heartbeat_blocks 0-100000, mem_limit_mb 64-4096, whole numbers; peers 64-hex endpoint ids; relays none or https URLs; no -disablewallet in extra_args (the node wallet holds the seat keys)."
   }
   validation {
-    condition     = length([for k, n in var.networks : k if n.enabled && (n.explorer != null || n.lightwallet != null || n.x402 != null)]) <= 1
-    error_message = "networks: one explorer, lightwallet or x402 per host (each owns the host's HTTPS port)."
+    condition = alltrue([for k, n in var.networks : n.yugen == null ? true : (
+      n.profile != "main" && n.pool == null && n.attestors == null && n.explorer == null && n.lightwallet == null && n.x402 == null &&
+      can(regex("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$", n.yugen.tools_image)) &&
+      can(regex("^https://[A-Za-z0-9._~/%-]+/$", n.yugen.bplan.base_url)) &&
+      can(regex("^[0-9a-f]{64}$", n.yugen.bplan.sums_sha256)) &&
+      !(n.yugen.bundler != null && n.yugen.host != null) &&
+      ((n.yugen.bundler == null && n.yugen.host == null) || can(regex("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$", n.yugen.proxy_image)))
+    )])
+    error_message = "networks: a yugen on a testnet profile only, never beside a pool, attestors, an explorer, a lightwallet or an x402 (their nodes do not mount the verifier yet); tools_image pinned by digest; bplan.base_url https://.../ (ending in /), bplan.sums_sha256 64 lowercase hex; a bundler or a host (never both) needs proxy_image pinned by digest and no explorer, lightwallet or x402 on the network."
+  }
+  validation {
+    condition = alltrue([for k, n in var.networks : try(n.yugen.bundler, null) == null ? true : (
+      can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", n.yugen.bundler.hostname)) &&
+      n.yugen.bundler.activation_height >= 0 && floor(n.yugen.bundler.activation_height) == n.yugen.bundler.activation_height &&
+      n.yugen.bundler.port >= 1024 && n.yugen.bundler.port <= 65535 && floor(n.yugen.bundler.port) == n.yugen.bundler.port &&
+      alltrue([for v in [n.yugen.bundler.max_bundle, n.yugen.bundler.sub_leaves, n.yugen.bundler.per_block] : v >= 1 && v <= 64 && floor(v) == v]) &&
+      n.yugen.bundler.b2workers >= 0 && n.yugen.bundler.b2workers <= 64 && floor(n.yugen.bundler.b2workers) == n.yugen.bundler.b2workers &&
+      n.yugen.bundler.b2timeout_s >= 30 && n.yugen.bundler.b2timeout_s <= 3600 && floor(n.yugen.bundler.b2timeout_s) == n.yugen.bundler.b2timeout_s &&
+      n.yugen.bundler.mem_limit_mb >= 2048 && n.yugen.bundler.mem_limit_mb <= 524288 && floor(n.yugen.bundler.mem_limit_mb) == n.yugen.bundler.mem_limit_mb
+    )])
+    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle, sub_leaves, per_block 1-64; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; whole numbers."
+  }
+  validation {
+    condition = alltrue([for k, n in var.networks : try(n.yugen.host, null) == null ? true : (
+      alltrue([for h in concat(values(n.yugen.host.per_seed), n.yugen.host.hostname == "" && n.yugen.host.id == "" ? [] : [{ hostname = n.yugen.host.hostname, id = n.yugen.host.id }]) :
+      can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", h.hostname)) && can(regex("^[A-Za-z0-9]{1,8}$", h.id))]) &&
+      (length(n.yugen.host.per_seed) > 0) != (n.yugen.host.hostname != "") &&
+      length(distinct([for h in values(n.yugen.host.per_seed) : h.id])) == length(n.yugen.host.per_seed) &&
+      length(distinct([for h in values(n.yugen.host.per_seed) : h.hostname])) == length(n.yugen.host.per_seed) &&
+      can(regex("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$", n.yugen.host.image)) &&
+      n.yugen.host.port >= 1024 && n.yugen.host.port <= 65535 && floor(n.yugen.host.port) == n.yugen.host.port &&
+      n.yugen.host.mem_limit_mb >= 128 && n.yugen.host.mem_limit_mb <= 65536 && floor(n.yugen.host.mem_limit_mb) == n.yugen.host.mem_limit_mb &&
+      (n.yugen.host.operator == null ? true : alltrue([for v in [n.yugen.host.operator.name, n.yugen.host.operator.jurisdiction, n.yugen.host.operator.contact] : can(regex("^[A-Za-z0-9 ._@:/+,()-]{0,80}$", v))]))
+    )])
+    error_message = "networks: a yugen host: either per_seed (one { hostname, id } per seed key, no name or id twice) or hostname and id, not both; each hostname a lowercase DNS name, each id 1-8 letters or digits; image pinned by digest; port 1024-65535; mem_limit_mb 128-65536, whole numbers; operator fields at most 80 plain characters."
+  }
+  validation {
+    condition     = length([for k, n in var.networks : k if n.enabled && (n.explorer != null || n.lightwallet != null || n.x402 != null || try(n.yugen.bundler, null) != null || try(n.yugen.host, null) != null)]) <= 1
+    error_message = "networks: one explorer, lightwallet, x402, Yugen bundler or Yugen host per host (each owns the host's HTTPS port)."
+  }
+  validation {
+    condition = alltrue([for k, n in var.networks : n.rpc_serve == null ? true : (
+      length(n.rpc_serve.cidrs) >= 1 && n.node_remote == null && n.profile != "main" &&
+      n.explorer == null && n.lightwallet == null && n.x402 == null &&
+      alltrue([for c in n.rpc_serve.cidrs : can(cidrhost(c, 0)) && can(regex("^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)", c))])
+    )])
+    error_message = "networks: rpc_serve.cidrs: one or more private IPv4 CIDRs (10/8, 172.16/12, 192.168/16: peered VPCs, never a public range); a testnet profile; not beside node_remote, an explorer, a lightwallet or an x402 host (their renders carry no client logins)."
+  }
+  validation {
+    condition = alltrue([for k, n in var.networks : n.node_remote == null ? true : (
+      can(regex("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$", n.node_remote.relay_image)) &&
+      ((n.node_remote.host != "") != (length(n.node_remote.per_seed) > 0)) &&
+      alltrue([for h in concat(n.node_remote.host == "" ? [] : [n.node_remote.host], values(n.node_remote.per_seed)) :
+      can(cidrhost("${h}/32", 0)) && can(regex("^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)", h))]) &&
+      (n.node_remote.zmq_port == null ? true : (n.node_remote.zmq_port >= 1024 && n.node_remote.zmq_port <= 65535 && floor(n.node_remote.zmq_port) == n.node_remote.zmq_port)) &&
+      n.profile != "main" && n.attestors == null && try(n.yugen.bundler, null) == null &&
+      !try(n.explorer.p2p_inbound, false)
+    )])
+    error_message = "networks: node_remote: relay_image pinned by digest; host or per_seed (not both), each a private IPv4 address; zmq_port 1024-65535; a testnet profile; never with attestors, a Yugen bundler or explorer.p2p_inbound (there is no node to accept peers)."
+  }
+  validation {
+    condition     = alltrue([for k, n in var.networks : n.seeds == null ? true : length(n.seeds) >= 1 && length(distinct(n.seeds)) == length(n.seeds)])
+    error_message = "networks: seeds: one or more distinct host keys (or leave it out: every host)."
   }
   validation {
     condition     = length([for k, n in var.networks : k if n.enabled]) >= 1
@@ -615,6 +760,90 @@ variable "lightwallet_acme_email" {
     condition     = can(regex("^([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)?$", var.lightwallet_acme_email))
     error_message = "lightwallet_acme_email: empty or an e-mail address."
   }
+}
+
+variable "yugen_ingress_cidrs" {
+  description = "Who may reach a network's Yugen bundler or Yugen host (networks.<key>.yugen) on ports 443 and 80 (80: Let's Encrypt's HTTP-01 challenge and the redirect). Provers on rented machines and wallets anywhere: everyone. Only used where a network has a bundler or a host."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+  validation {
+    condition     = alltrue([for c in var.yugen_ingress_cidrs : can(cidrhost(c, 0))])
+    error_message = "yugen_ingress_cidrs: IPv4 CIDRs."
+  }
+}
+
+variable "yugen_acme_email" {
+  description = "The contact a Yugen bundler's or host's proxy gives Let's Encrypt (optional; empty = none). From a secret, never committed. Sensitive: it reaches only the network configs."
+  type        = string
+  default     = ""
+  sensitive   = true
+  validation {
+    condition     = can(regex("^([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)?$", var.yugen_acme_email))
+    error_message = "yugen_acme_email: empty or an e-mail address."
+  }
+}
+
+variable "yugen_bundler_auth" {
+  description = "The basic-auth credential a Yugen bundler requires of its provers and clients (USER:PASSWORD, yugen-bundlerd --auth), from a secret, never committed; the provers get the same value from theirs. Empty with a bundler is refused. Sensitive: it reaches only the network configs (seedctl writes it to a root-only file)."
+  type        = string
+  default     = ""
+  sensitive   = true
+  validation {
+    condition     = var.yugen_bundler_auth == "" || can(regex("^[A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128}$", var.yugen_bundler_auth))
+    error_message = "yugen_bundler_auth: empty or USER:PASSWORD (user 1-32 of A-Za-z0-9._-, password 24-128 of A-Za-z0-9._~-)."
+  }
+}
+
+variable "rpc_serve_clients" {
+  description = "The clients of every node with networks.<key>.rpc_serve: one USER:PASSWORD per client name (lowercase, e.g. explorer, lightwallet, x402, pool, h0, h1), each from its own secret, never committed. The node admits each as an rpcauth login (seedctl writes the salted HMAC to a root-only file; the node's own credential stays the random local one), so one client is revoked alone by removing its entry, or rotated by changing it. Sensitive: it reaches only the network configs."
+  type        = map(string)
+  default     = {}
+  sensitive   = true
+  validation {
+    condition     = alltrue([for c, a in var.rpc_serve_clients : can(regex("^[a-z0-9-]{1,32}$", c)) && can(regex("^[A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128}$", a)) && split(":", a)[0] != "seed"]) && length(distinct([for a in values(var.rpc_serve_clients) : split(":", a)[0]])) == length(var.rpc_serve_clients)
+    error_message = "rpc_serve_clients: each name 1-32 of a-z0-9-, each value USER:PASSWORD (user 1-32 of A-Za-z0-9._-, never seed, no user twice; password 24-128 of A-Za-z0-9._~-)."
+  }
+}
+
+variable "node_remote_auth" {
+  description = "The RPC credential of the remote node of every network with networks.<key>.node_remote (USER:PASSWORD; this client's entry in the serving root's var.rpc_serve_clients), from a secret, never committed. Sensitive: it reaches only the network configs (seedctl writes it to a root-only file)."
+  type        = string
+  default     = ""
+  sensitive   = true
+  validation {
+    condition     = var.node_remote_auth == "" || can(regex("^[A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128}$", var.node_remote_auth))
+    error_message = "node_remote_auth: empty or USER:PASSWORD (user 1-32 of A-Za-z0-9._-, password 24-128 of A-Za-z0-9._~-)."
+  }
+}
+
+variable "node_remote_auth_per_seed" {
+  description = "Per host of this root (seed key => USER:PASSWORD), a login of its own on its remote node instead of var.node_remote_auth (a Yugen mailbox pair: H0 and H1 revocable apart). Each the host's entry in its serving root's var.rpc_serve_clients; from secrets, never committed. Sensitive: it reaches only the network configs."
+  type        = map(string)
+  default     = {}
+  sensitive   = true
+  validation {
+    condition     = alltrue([for s, a in var.node_remote_auth_per_seed : can(regex("^[A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128}$", a))])
+    error_message = "node_remote_auth_per_seed: each value USER:PASSWORD (user 1-32 of A-Za-z0-9._-, password 24-128 of A-Za-z0-9._~-)."
+  }
+}
+
+variable "peer_routes" {
+  description = "Routes to peered VPCs: { <destination CIDR> = <VPC peering connection id> }, added to this layer's route table (the caller creates the peering connections; README.md, \"Shared nodes\"). Empty = none."
+  type        = map(string)
+  default     = {}
+  validation {
+    condition     = alltrue([for c, p in var.peer_routes : can(cidrhost(c, 0)) && can(regex("^pcx-[0-9a-f]+$", p))])
+    error_message = "peer_routes: { IPv4 CIDR = pcx-... }."
+  }
+}
+
+variable "seed_sizes" {
+  description = "Per host of var.seeds: an instance_type or data_volume_size (GiB) other than var.instance_type and var.data_volume_size, e.g. the one seed that runs a Yugen node. A larger data volume is grown in place (seedctl grows the file system at the next apply); a smaller one is refused by EC2. Empty = every host the same."
+  type = map(object({
+    instance_type    = optional(string)
+    data_volume_size = optional(number)
+  }))
+  default = {}
 }
 
 variable "x402_ingress_cidrs" {

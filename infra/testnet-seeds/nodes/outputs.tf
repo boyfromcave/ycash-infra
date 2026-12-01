@@ -49,7 +49,7 @@ output "explorers" {
 }
 
 output "host_files" {
-  description = "The files seedctl needs for an apply or a reset beyond itself (the prefix tools; for an explorer, seedctl-explorer and in build mode the Inzyght build context; for a lightwallet, seedctl-lightwallet; for an x402 host, seedctl-x402; for a pool with quotes, seedctl-quote; for attestors, seedctl-attest), as one JSON map of name to { mode, content }, gzip + base64: the deploy workflow hands it to `seedctl install-files` before every run, as it installs seedctl. Empty when there are none. No secret."
+  description = "The files seedctl needs for an apply or a reset beyond itself (the prefix tools; for an explorer, seedctl-explorer and in build mode the Inzyght build context; for a lightwallet, seedctl-lightwallet; for an x402 host, seedctl-x402; for a pool with quotes, seedctl-quote; for attestors, seedctl-attest; for a Yugen node, seedctl-yugen), as one JSON map of name to { mode, content }, gzip + base64: the deploy workflow hands it to `seedctl install-files` before every run, as it installs seedctl. Empty when there are none. No secret."
   value       = length(local.host_files) == 0 ? "" : base64gzip(jsonencode(local.host_files))
 }
 
@@ -83,4 +83,26 @@ output "x402s" {
     facilitator = n.x402.facilitator_image
     faucet_img  = n.x402.faucet_image
   } if n.x402 != null }
+}
+
+output "yugens" {
+  description = "Per enabled network with a yugen: its bundler's or host's public URL and the images it runs; no credential, no e-mail address."
+  value = { for k, n in local.enabled : k => {
+    tools   = n.yugen.tools_image
+    bundler = n.yugen.bundler == null ? null : "https://${n.yugen.bundler.hostname}"
+    host = n.yugen.host == null ? null : {
+      image = n.yugen.host.image
+      hosts = length(n.yugen.host.per_seed) > 0 ? { for s, h in n.yugen.host.per_seed : s => { id = h.id, url = "https://${h.hostname}" } } : { for s in local.seed_keys : s => { id = n.yugen.host.id, url = "https://${n.yugen.host.hostname}" } }
+    }
+  } if n.yugen != null }
+}
+
+output "private_ips" {
+  description = "Per host: its private address in this layer's VPC (a shared node's address for its clients' node_remote; README.md, \"Shared nodes\")."
+  value       = { for k, i in aws_network_interface.seed : k => i.private_ip }
+}
+
+output "vpc" {
+  description = "This layer's VPC: id, CIDR and the route table, for the caller's VPC peering (README.md, \"Shared nodes\")."
+  value       = { id = aws_vpc.seeds.id, cidr = aws_vpc.seeds.cidr_block, route_table_id = aws_route_table.public.id }
 }
