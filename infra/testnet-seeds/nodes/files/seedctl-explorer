@@ -53,6 +53,15 @@ explorer_up() { # net
   local net=$1 f="$D/$1/applied.json"
   # a value-pools page removed from the config: its container goes, its sample file stays
   if [ -d "$D/$net/explorer/pools" ] && ! pools_of "$f"; then docker rm -f "pools-$net" >/dev/null 2>&1 || true; fi
+  # Inzyght caches the node's getnetworkinfo and getpeerinfo and refreshes them only on a new block,
+  # so after the node (or the relay in its place, node_remote) was recreated it would keep showing the
+  # previous node's peers while the chain does not move. Restart it when it is older than the node.
+  local ns is
+  ns=$(dinspect '{{.State.StartedAt}}' "ycashd-$net" ""); is=$(dinspect '{{.State.StartedAt}}' "inzyght-$net" "")
+  if [ -n "$ns" ] && [ -n "$is" ] && [[ "$is" < "$ns" ]]; then
+    log "$net: Inzyght started before the node: restarting it, so it reads the current node"
+    docker restart "inzyght-$net" >/dev/null || die "$net: could not restart inzyght-$net"
+  fi
   wait_explorer "$net" 600 || die "$net: the explorer did not come up within 10 minutes (docker logs inzyght-$net / postgres-$net / proxy-$net)"
   if grep -q '^  inzyght:' "$O/net/$net/compose.yaml"; then
     log "$net explorer up: $(explorer_image "$f"), $(cfg "$f" '.explorer.hostname')"
