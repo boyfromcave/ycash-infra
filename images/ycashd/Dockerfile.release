@@ -1,0 +1,46 @@
+# Copyright (c) 2026 The Ycash developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or https://www.opensource.org/licenses/mit-license.php .
+#
+# The ycashd image from a signed ycash6 RELEASE package instead of a source build
+# (node-image.yml with the `release` input). Build context = the node tree checked out at the
+# release tag's commit, with the release's linux x86_64 package unpacked into .release-bin/ by the
+# workflow after it checked SHA256SUMS, its minisign signature and the package's build provenance.
+# So the image holds exactly the released binaries, the Yugen helpers among them (yugen-leafverify,
+# yugen-sendbuild, yewd-yugen next to ycashd, where ycashd looks for them). Not in the package and
+# so not here: System B's b2verify and its verifying plan; the seeds mount those
+# (seedctl-yugen: the yugen-bundler image and the plan fetched against its pinned SHA256SUMS).
+# The runtime stage is the tree's own contrib/docker/ycashd/Dockerfile runtime stage, unchanged
+# but for where the binaries come from.
+FROM ubuntu:22.04
+ARG TARGETARCH
+ARG MINISIGN_VERSION=0.12
+ARG MINISIGN_SHA256=9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libtinfo5 curl jq netcat-openbsd python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac \
+ && curl -fsSL -o /tmp/minisign.tar.gz "https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-linux.tar.gz" \
+ && echo "${MINISIGN_SHA256}  /tmp/minisign.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/minisign.tar.gz -C /tmp \
+ && install -m 0755 "/tmp/minisign-linux/${arch}/minisign" /usr/local/bin/minisign \
+ && rm -rf /tmp/minisign.tar.gz /tmp/minisign-linux \
+ && minisign -v \
+ && useradd --home-dir /srv/ycash --create-home --uid 2001 --shell /bin/sh ycash \
+ && mkdir -p /var/lib/ycash && chown -R ycash:ycash /srv/ycash /var/lib/ycash
+COPY .release-bin/ycashd .release-bin/ycash-cli .release-bin/ycash-tx .release-bin/ycashd-wallet-tool \
+     .release-bin/yugen-leafverify .release-bin/yugen-sendbuild .release-bin/yewd-yugen /usr/local/bin/
+COPY contrib/docker/ycashd/entrypoint.sh /usr/local/bin/ycashd-entrypoint
+COPY contrib/bootstrap/ycash-bootstrap /usr/local/share/ycash/bootstrap/ycash-bootstrap
+COPY contrib/bootstrap/keys/ /usr/local/share/ycash/bootstrap/keys/
+COPY contrib/yellowback/profiles/ybprofile.py contrib/yellowback/profiles/*.toml /usr/local/share/ycash/yellowback/profiles/
+RUN chmod +x /usr/local/bin/ycashd-entrypoint /usr/local/share/ycash/bootstrap/ycash-bootstrap \
+ && ln -s /usr/local/share/ycash/bootstrap/ycash-bootstrap /usr/local/bin/ycash-bootstrap \
+ && ycashd -version | head -1 && ycash-cli -version | head -1
+USER ycash
+ENV HOME=/srv/ycash
+VOLUME ["/var/lib/ycash"]
+EXPOSE 8832 8833 18832 18833
+HEALTHCHECK --interval=60s --timeout=30s --start-period=30m --retries=3 \
+  CMD d="${YCASHD_DATADIR:-/var/lib/ycash}"; \
+      ycash-cli -datadir="$d" -conf="${YCASHD_CONF:-$d/ycash.conf}" -rpcclienttimeout=25 getblockchaininfo >/dev/null || exit 1
+ENTRYPOINT ["ycashd-entrypoint"]
