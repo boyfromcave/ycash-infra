@@ -39,7 +39,7 @@ RUN cd yugen-proof-b2 && cargo build -q --release --locked --features cat1t,blak
 RUN cd yugen-bundler && cargo build -q --release --locked --manifest-path crates/bundler-verify/Cargo.toml --bin yugen-bundlerd
 RUN mkdir -p /out \
     && install -m 0755 yugen-proof-b2/target/release/b2verify yugen-proof-b2/target/release/examples/recbench /out/ \
-    && install -m 0755 "$(find yugen-bundler/crates/bundler-verify -path '*/release/yugen-bundlerd' -type f | head -n 1)" /out/yugen-bundlerd \
+    && install -m 0755 "$(find yugen-bundler/target yugen-bundler/crates/bundler-verify -path '*/release/yugen-bundlerd' -type f 2>/dev/null | head -n 1)" /out/yugen-bundlerd \
     && printf 'yugen-bundler %s\nyugen-proof-b2 %s\n' "$BUNDLER_COMMIT" "$PROOF_B2_COMMIT" > /out/SOURCES \
     && cat yugen-bundler/PINS >> /out/SOURCES
 
