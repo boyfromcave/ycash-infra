@@ -1,0 +1,304 @@
+#!/bin/bash
+# Copyright (c) 2026 The Ycash developers
+# Distributed under the MIT software license, see the accompanying
+# file LICENSE or https://www.opensource.org/licenses/mit-license.php .
+#
+# seedctl-yugen: the Yugen half of seedctl (sourced by seedctl, never run by itself). A network whose
+# config has a `yugen` is a Yugen node (README.md, "The Yugen hosts"): with a Yugen height ycashd
+# needs System B's verifier and its verifying plan at startup (-yugenb2verify, -yugenbplan). This
+# half takes `b2verify` out of the pinned tools image and fetches the plan against its pinned
+# SHA256SUMS, once per host and pin, and mounts both read-only into the node. With `yugen.bundler`
+# it runs yugen-bundlerd (the bundling node: tasks to provers, finished bundles to the node) and with
+# `yugen.host` yugen-hostd (the Yugen mailbox / PIR host), each on the node's RPC at 127.0.0.1, its
+# own JSON-RPC on 127.0.0.1, published only by a TLS proxy (Caddy) at its public name. Installed
+# beside seedctl by the deploy workflow (the module's host_files), kept on the data volume for boot.
+# shellcheck disable=SC2034  # variables used by seedctl, which sources this file
+# shellcheck disable=SC2154  # D, O, UID_NODE, cfg, die, log, dinspect, imds_guard, install_conf, job_json: seedctl's
+
+YG_DIGEST_RE='^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$'
+UID_BUNDLER=2010             # images/yugen-bundler/Dockerfile: useradd --uid 2010
+UID_YHOST=2011               # images/yugen-hostd/Dockerfile: useradd --uid 2011
+UID_YPROXY=2012              # Caddy runs as this uid, not root
+
+yg_bundler_of() { [ "$(cfg "$1" '.yugen.bundler != null' 2>/dev/null)" = true ]; }   # config file
+yg_host_of() { [ "$(cfg "$1" '.yugen.host != null' 2>/dev/null)" = true ]; }         # config file
+# this host's own hostname or id: per_seed[SEED_NAME] for a pair in one root, else the host's own fields
+yg_h() { jq -r --arg s "$SEED_NAME" --arg k "$2" '((.yugen.host.per_seed // {})[$s] // {})[$k] // .yugen.host[$k] // ""' "$1"; }   # file field
+yugen_rm() { docker rm -f "bundler-$1" "yhost-$1" "yproxy-$1" >/dev/null 2>&1 || true; }   # net
+
+# check_config's yugen half: every value lands in a compose file, a conf file or a Caddyfile. The
+# config carries the provers' credential and the certificate contact: root only (applied.json keeps
+# the mode).
+yugen_check() { # file name
+  chmod 0600 "$1"
+  jq -e --arg digest "$YG_DIGEST_RE" --arg seed "$SEED_NAME" '
+    def dns: test("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$");
+    def whole($a; $b): type == "number" and . >= $a and . <= $b and . == floor;
+    (.network == "testnet") and (.pool == null) and (.explorer == null) and (.lightwallet == null) and (.x402 == null)
+    and (.yugen.tools_image | test($digest))
+    and (.yugen.bplan.base_url | test("^https://[A-Za-z0-9._~/%-]+/$"))
+    and (.yugen.bplan.sums_sha256 | test("^[0-9a-f]{64}$"))
+    and ((.yugen.acme_email // "") | test("^([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)?$"))
+    and ((.yugen.bundler == null) or (.yugen.host == null))
+    and ((.yugen.bundler == null and .yugen.host == null) or (.yugen.proxy_image | test($digest)))
+    and (.yugen.bundler == null or (
+      (.yugen.bundler.hostname | dns)
+      and (.yugen.bundler.auth | test("^[A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128}$"))
+      and (.yugen.bundler.activation_height | whole(1; 100000000))
+      and (.yugen.bundler.port | whole(1024; 65535))
+      and ([.yugen.bundler.max_bundle, .yugen.bundler.sub_leaves, .yugen.bundler.per_block] | all(whole(1; 64)))
+      and (.yugen.bundler.b2workers | whole(0; 64))
+      and (.yugen.bundler.b2timeout_s | whole(30; 3600))
+      and (.yugen.bundler.mem_limit_mb | whole(2048; 524288))
+      and (.yugen.bundler.network == 1)))
+    and (.yugen.host == null or (
+      (((.yugen.host.per_seed // {})[$seed] // {}).hostname // .yugen.host.hostname | dns)
+      and (.yugen.host.image | test($digest))
+      and (((.yugen.host.per_seed // {})[$seed] // {}).id // .yugen.host.id | test("^[A-Za-z0-9]{1,8}$"))
+      and (.yugen.host.port | whole(1024; 65535))
+      and (.yugen.host.mem_limit_mb | whole(128; 65536))
+      and (.yugen.host.operator == null or ([.yugen.host.operator[]] | all(type == "string" and test("^[A-Za-z0-9 ._@:/+,()-]{0,80}$"))))))
+  ' "$1" >/dev/null || die "the yugen in the config for $2 is not valid"
+}
+
+yg_tools_dir() { echo "$D/yugen/tools/$(cfg "$1" .yugen.tools_image | sed 's/.*@sha256://')"; }   # file
+yg_plan_dir() { echo "$D/yugen/bplan/$(cfg "$1" .yugen.bplan.sums_sha256)"; }                     # file
+
+# The verifier and the plan, once per host and pin (kept across resets: neither is chain data).
+# b2verify is copied out of the tools image (pulled by digest; the image is built in public from
+# pinned commits, yugen-bundler-image.yml). The plan: SHA256SUMS from bplan.base_url must hash to
+# bplan.sums_sha256; each file it lists (plain names only) is fetched and checked against it; only
+# then is the directory marked VERIFIED and moved into place. Both are world-readable, never
+# writable by the node, the bundler or the host.
+yugen_tools() { # net file
+  local f=$2 img T P tmp cid base n
+  img=$(cfg "$f" .yugen.tools_image); T=$(yg_tools_dir "$f"); P=$(yg_plan_dir "$f")
+  if [ ! -x "$T/b2verify" ]; then
+    log "$1: taking b2verify out of $img"
+    retry docker pull -q "$img" >/dev/null || die "$1: could not pull the Yugen tools image"
+    mkdir -p "$T.new"; cid=$(docker create "$img") || die "$1: could not create a container from the tools image"
+    docker cp "$cid:/usr/local/bin/b2verify" "$T.new/b2verify" || { docker rm -f "$cid" >/dev/null; die "$1: the tools image has no /usr/local/bin/b2verify"; }
+    docker rm -f "$cid" >/dev/null
+    chmod 0755 "$T.new" "$T.new/b2verify"; rm -rf "$T"; mv "$T.new" "$T"
+  fi
+  if [ ! -e "$P/VERIFIED" ]; then
+    base=$(cfg "$f" .yugen.bplan.base_url); tmp="$P.tmp"
+    log "$1: fetching System B's verifying plan (pin $(cfg "$f" .yugen.bplan.sums_sha256))"
+    rm -rf "$tmp"; mkdir -p "$tmp"
+    retry curl -fsSL --proto '=https' --max-time 120 -o "$tmp/SHA256SUMS" "${base}SHA256SUMS" || die "$1: no SHA256SUMS at the plan's base_url"
+    [ "$(sha256sum < "$tmp/SHA256SUMS" | cut -d' ' -f1)" = "$(cfg "$f" .yugen.bplan.sums_sha256)" ] \
+      || die "$1: the plan's SHA256SUMS does not match its pin; refused"
+    [ -s "$tmp/SHA256SUMS" ] || die "$1: the plan's SHA256SUMS is empty"
+    grep -Eqv '^[0-9a-f]{64}  [A-Za-z0-9._-]{1,64}$' "$tmp/SHA256SUMS" && die "$1: the plan's SHA256SUMS has a line that is not <sha256>  <plain name>"
+    while read -r _ n; do
+      case $n in SHA256SUMS | VERIFIED) die "$1: the plan lists a reserved name" ;; esac
+      retry curl -fsSL --proto '=https' --max-time 1800 -o "$tmp/$n" "$base$n" || die "$1: could not fetch plan file $n"
+    done < "$tmp/SHA256SUMS"
+    (cd "$tmp" && sha256sum -c --quiet SHA256SUMS) || die "$1: a plan file does not match SHA256SUMS; refused"
+    touch "$tmp/VERIFIED"; chmod -R a+rX,go-w "$tmp"; rm -rf "$P"; mv "$tmp" "$P"
+  fi
+  chmod 0755 "$D/yugen" "$D/yugen/tools" "$D/yugen/bplan" 2>/dev/null || true
+}
+
+# render's default branch: the node's extra read-only mounts (after its datadir), once yugen_tools
+# has put the verifier and the plan in place (render calls it first, so boot and prefix-check too).
+yugen_node_volumes() { # file
+  printf ', "%s:/opt/yugen/bin:ro", "%s:/opt/yugen/bplan:ro"' "$(yg_tools_dir "$1")" "$(yg_plan_dir "$1")"
+}
+
+# The node's credential for the bundler or the host, and (bundler) the provers' credential: files read
+# by the service's uid only, never on a command line of the host or in an environment variable (the
+# images' entrypoints read them).
+yugen_files() { # net file
+  local Y="$D/$1/yugen"
+  mkdir -p "$Y/caddy/data" "$Y/caddy/config"
+  chmod 0711 "$Y"
+  if yg_bundler_of "$2"; then
+    mkdir -p "$Y/bundler"
+    ( umask 077
+      # shellcheck source=/dev/null
+      . "$D/$1/rpc.env"
+      printf 'NODE_AUTH=%s:%s\nAUTH=%s\n' "$YCASHD_RPC_USER" "$YCASHD_RPC_PASSWORD" "$(cfg "$2" .yugen.bundler.auth)" > "$Y/bundler.conf.new" )
+    if [ "$(id -u)" = 0 ]; then chown "$UID_BUNDLER:$UID_BUNDLER" "$Y/bundler.conf.new"; chown -R "$UID_BUNDLER:$UID_BUNDLER" "$Y/bundler"; fi
+    chmod 0400 "$Y/bundler.conf.new"; install_conf "$1" bundler "$Y/bundler.conf.new" "$Y/bundler.conf"
+  fi
+  if yg_host_of "$2"; then
+    mkdir -p "$Y/host"
+    ( umask 077
+      # shellcheck source=/dev/null
+      . "$D/$1/rpc.env"
+      printf 'RPCUSER=%s\nRPCPASSWORD=%s\n' "$YCASHD_RPC_USER" "$YCASHD_RPC_PASSWORD" > "$Y/hostd.conf.new" )
+    jq -c '.yugen.host.operator // {}' "$2" > "$Y/operator.json.new"
+    if [ "$(id -u)" = 0 ]; then chown "$UID_YHOST:$UID_YHOST" "$Y/hostd.conf.new"; chown -R "$UID_YHOST:$UID_YHOST" "$Y/host"; fi
+    chmod 0400 "$Y/hostd.conf.new"; install_conf "$1" yhost "$Y/hostd.conf.new" "$Y/hostd.conf"
+    chmod 0444 "$Y/operator.json.new"; mv -f "$Y/operator.json.new" "$Y/operator.json"
+  fi
+  if [ "$(id -u)" = 0 ]; then chown -R "$UID_YPROXY:$UID_YPROXY" "$Y/caddy"; fi
+}
+
+# The Caddyfile: TLS for the public name (Let's Encrypt over HTTP-01 on port 80, the redirect to
+# HTTPS), every request to the service on loopback, streamed (a prover's getbundletemplate may
+# long-poll). The bundler's bodies carry proofs (up to 64 MB); the host's records and mailbox
+# entries are small (4 MB). The client's address is never logged by the service (yugen-hostd's
+# queries.log holds method names only); Caddy's own access log is off for the host, so no line
+# links a client's address to a query.
+yugen_caddyfile() { # net file
+  local f=$2 host port email max log
+  email=$(cfg "$f" '.yugen.acme_email // ""')
+  if yg_bundler_of "$f"; then host=$(cfg "$f" .yugen.bundler.hostname); port=$(cfg "$f" .yugen.bundler.port); max=64MB; log=$'\tlog {\n\t\toutput stdout\n\t\tformat json\n\t}'
+  else host=$(yg_h "$f" hostname); port=$(cfg "$f" .yugen.host.port); max=4MB; log=$'\tlog {\n\t\toutput discard\n\t}'; fi
+  printf '# rendered by seedctl for %s: the Yugen %s (ycash-infra infra/testnet-seeds/README.md, "The Yugen hosts")\n{\n\tadmin off\n' "$1" "$(yg_bundler_of "$f" && echo bundler || echo host)"
+  [ -z "$email" ] || printf '\temail %s\n' "$email"
+  cat <<CADDY
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 5m
+		}
+	}
+}
+
+$host {
+$log
+	request_body {
+		max_size $max
+	}
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+	}
+	reverse_proxy 127.0.0.1:$port {
+		flush_interval -1
+	}
+	handle_errors 502 503 504 {
+		respond "This Yugen service is starting: its node is importing the chain or catching up. Try again in a few minutes." 503
+	}
+}
+CADDY
+}
+
+# render's yugen services, after the node (host networking, as the pool: each service on loopback;
+# an owner rule keeps each uid from the instance metadata service). Not while the prefix is imported:
+# both follow the chain from Yugen's activation; prefix-check renders them once the import is done.
+render_yugen() { # net file loadblock-flags
+  local net=$1 f=$2 importing=$3 R="$O/net/$1" Y="$D/$1/yugen" rpc
+  yg_bundler_of "$f" || yg_host_of "$f" || return 0
+  [ -z "$importing" ] || return 0
+  rpc=$(cfg "$f" .rpc_port)
+  yugen_files "$net" "$f"
+  yugen_caddyfile "$net" "$f" > "$R/Caddyfile.new"
+  chmod 0640 "$R/Caddyfile.new"
+  if [ "$(id -u)" = 0 ]; then chown "0:$UID_YPROXY" "$R/Caddyfile.new"; fi
+  install_conf "$net" yproxy "$R/Caddyfile.new" "$R/Caddyfile"
+  imds_guard "$UID_YPROXY"
+  if yg_bundler_of "$f"; then
+    imds_guard "$UID_BUNDLER"
+    cat >> "$R/compose.yaml" <<YAML
+  bundler:
+    image: $(cfg "$f" .yugen.tools_image)
+    container_name: bundler-$net
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [ycashd]
+    user: "$UID_BUNDLER:$UID_BUNDLER"
+    read_only: true
+    tmpfs: ["/tmp:size=256m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: $(cfg "$f" .yugen.bundler.mem_limit_mb)m
+    volumes: ["$Y/bundler.conf:/etc/yugen/bundler.conf:ro", "$Y/bundler:/var/lib/yugen-bundler", "$(yg_plan_dir "$f"):/opt/yugen/bplan:ro"]
+    command: ["--node", "127.0.0.1:$rpc", "--listen", "127.0.0.1:$(cfg "$f" .yugen.bundler.port)", "--b2verify", "/usr/local/bin/b2verify", "--b2plan", "/opt/yugen/bplan", "--b2timeout-s", "$(cfg "$f" .yugen.bundler.b2timeout_s)", "--b2workers", "$(cfg "$f" .yugen.bundler.b2workers)", "--max-bundle", "$(cfg "$f" .yugen.bundler.max_bundle)", "--sub-leaves", "$(cfg "$f" .yugen.bundler.sub_leaves)", "--per-block", "$(cfg "$f" .yugen.bundler.per_block)", "--network", "1", "--activation-height", "$(cfg "$f" .yugen.bundler.activation_height)", "--work", "/var/lib/yugen-bundler"]
+    stop_grace_period: 60s
+    logging: { driver: json-file, options: { max-size: 50m, max-file: "4" } }
+YAML
+  else
+    imds_guard "$UID_YHOST"
+    cat >> "$R/compose.yaml" <<YAML
+  yhost:
+    image: $(cfg "$f" .yugen.host.image)
+    container_name: yhost-$net
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [ycashd]
+    user: "$UID_YHOST:$UID_YHOST"
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: $(cfg "$f" .yugen.host.mem_limit_mb)m
+    volumes: ["$Y/hostd.conf:/etc/yugen/hostd.conf:ro", "$Y/operator.json:/etc/yugen/operator.json:ro", "$Y/host:/var/lib/yugen-hostd"]
+    command: ["-id=$(yg_h "$f" id)", "-datadir=/var/lib/yugen-hostd", "-listen=127.0.0.1:$(cfg "$f" .yugen.host.port)", "-node=127.0.0.1:$rpc", "-network=testnet", "-operator_file=/etc/yugen/operator.json"]
+    stop_grace_period: 30s
+    logging: { driver: json-file, options: { max-size: 20m, max-file: "3" } }
+YAML
+  fi
+  cat >> "$R/compose.yaml" <<YAML
+  yproxy:
+    image: $(cfg "$f" .yugen.proxy_image)
+    container_name: yproxy-$net
+    restart: unless-stopped
+    network_mode: host
+    user: "$UID_YPROXY:$UID_YPROXY"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["$R/Caddyfile:/etc/caddy/Caddyfile:ro", "$Y/caddy/data:/data", "$Y/caddy/config:/config"]
+    mem_limit: 128m
+    stop_grace_period: 10s
+    logging: { driver: json-file, options: { max-size: 20m, max-file: "3" } }
+YAML
+}
+
+# The service's own answer on loopback: the host's yh_getinfo (no auth), the bundler's HTTP status
+# (401 without the credential: it listens), "none" with no connection.
+yg_probe() { # file
+  local f=$1 code
+  if yg_bundler_of "$f"; then
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -d '{"id":0,"method":"getbundletemplate","params":[]}' "http://127.0.0.1:$(cfg "$f" .yugen.bundler.port)/" 2>/dev/null || true)
+    [ -n "$code" ] && [ "$code" != 000 ] && echo "http $code" || echo none
+  else
+    curl -fsS --max-time 5 -d '{"id":0,"method":"yh_getinfo","params":[]}' "http://127.0.0.1:$(cfg "$f" .yugen.host.port)/" 2>/dev/null \
+      | jq -c '.result // .' 2>/dev/null || echo none
+  fi
+}
+
+# apply, after the containers are up (or, while the prefix is imported, nothing to wait for).
+yugen_up() { # net
+  local f="$D/$1/applied.json" i=0
+  if ! yg_bundler_of "$f" && ! yg_host_of "$f"; then yugen_rm "$1"; log "$1 yugen: a Yugen node (verifier and plan mounted)"; return 0; fi
+  if ! grep -Eq '^  (bundler|yhost):' "$O/net/$1/compose.yaml"; then
+    log "$1 yugen: the service starts once the prefix is imported (prefix-check, every 10 minutes)"; return 0
+  fi
+  while [ "$i" -lt 600 ]; do
+    if [ "$(yg_probe "$f")" != none ] && [ "$(dinspect '{{.State.Status}}' "yproxy-$1" absent)" = running ]; then
+      log "$1 yugen up: $(yg_bundler_of "$f" && echo "bundler $(cfg "$f" .yugen.bundler.hostname)" || echo "host $(yg_h "$f" id) $(yg_h "$f" hostname)")"
+      return 0
+    fi
+    sleep 5; i=$((i + 5))
+  done
+  die "$1: the Yugen service did not answer within 10 minutes (docker logs bundler-$1 / yhost-$1 / yproxy-$1)"
+}
+
+# status's `yugen` field: the verifier and plan in place, the containers, the service's own answer
+# on loopback and through its public name (DNS, the address, the security group, the certificate).
+yugen_status() { # net
+  local f="$D/$1/applied.json" st='{}' c url="" pub=none local_
+  [ "$(cfg "$f" '.yugen != null' 2>/dev/null)" = true ] || { echo null; return 0; }
+  for c in bundler yhost yproxy; do
+    st=$(jq -c --arg k "$c" --arg v "$(dinspect '{{.State.Status}}' "$c-$1" absent)" '. + {($k): $v}' <<<"$st")
+  done
+  local_=$(yg_probe "$f")
+  if yg_bundler_of "$f"; then url="https://$(cfg "$f" .yugen.bundler.hostname)/"
+  elif yg_host_of "$f"; then url="https://$(yg_h "$f" hostname)/"; fi
+  if [ -n "$url" ]; then
+    pub=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -d '{"id":0,"method":"yh_getinfo","params":[]}' "$url" 2>/dev/null || true)
+    [ -n "$pub" ] && [ "$pub" != 000 ] || pub=none
+  fi
+  jq -cn --argjson c "$st" --arg b2 "$([ -x "$(yg_tools_dir "$f")/b2verify" ] && echo yes || echo no)" \
+    --arg plan "$([ -e "$(yg_plan_dir "$f")/VERIFIED" ] && echo verified || echo missing)" \
+    --arg url "$url" --arg local "$local_" --arg pub "$pub" \
+    '{b2verify: $b2, bplan: $plan} + $c + {url: (if $url == "" then null else $url end), onHost: ($local | fromjson? // $local), publicHttp: $pub}'
+}

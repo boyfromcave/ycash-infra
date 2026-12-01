@@ -1030,6 +1030,103 @@ What an `x402` adds, per host (`files/seedctl-x402`, seedctl's x402 half):
   - **`status`** adds `privateBase` (the base address) and `privateIssued` (addresses issued so
     far). The private routes are not probed: a probe's 402 would issue an address.
 
+## The Yugen hosts (a network's `yugen`)
+
+Release 6.23 activates Yugen on testnet-yb-fast. A Yugen node needs System B's verifier and its
+verifying plan at startup (`-yugenb2verify`, `-yugenbplan`; ycash6 `doc/yugen-node.md`, item 5), so a
+network's `yugen` does three things on its host (files/seedctl-yugen):
+
+- **the verifier and the plan, for the node.** `b2verify` is copied out of `tools_image`
+  (`images/yugen-bundler`, built from public commits of yugen-bundler and yugen-proof-b2 with the
+  features `docs/b2verify.md` names; `yugen-bundler-image.yml`). The plan is fetched from
+  `bplan.base_url`: its `SHA256SUMS` must hash to `bplan.sums_sha256`, then every file it lists is
+  fetched and checked. Both live on the data volume per pin (`/srv/ycash-data/yugen/`), are kept
+  across resets (they are not chain data) and reach the node read-only at `/opt/yugen/bin` and
+  `/opt/yugen/bplan`. `b2verify root` takes about 10 GB of memory (yugen-proof-b2
+  `docs/b2verify.md`, "Footprint"): a Yugen node's host is sized for it.
+- **`bundler`: yugen-bundlerd**, the bundling node (yugen-bundler README; the prover protocol is its
+  `docs/task-protocol.md`), from the same image, on the node's RPC (its credential in a file only the
+  bundler's uid reads), its JSON-RPC on 127.0.0.1:`port`, with basic auth (`var.yugen_bundler_auth`,
+  from a secret: the provers get the same value from theirs). System A is verified in process,
+  System B by `b2verify` against the same plan (`b2workers` at once, 0 = as memory allows; about 5 GB
+  each, 10 GB for a root). `activation_height` is the release's Yugen height (0 is refused, so a
+  placeholder never plans); `--network 1` (testnet). The node keeps no wallet, unless it is a shared
+  node (`rpc_serve`, "Shared nodes"), whose wallet an x402 host on it uses.
+- **`host`: yugen-hostd**, the Yugen mailbox / PIR host of lightwalletd-dd (`yugen/docs/yugen-host.md`
+  in that repository; `images/yugen-hostd`, `yugen-hostd-image.yml`), host `id` (H0, H1), on the
+  node's RPC, its JSON-RPC on 127.0.0.1:`port`, no auth (wallets query and upload). Its
+  `queries.log` holds method names only; `-debug_log_queries` is refused by the image's entrypoint
+  (it would log the clients' DPF keys and break two-server PIR privacy), and the TLS proxy keeps no
+  access log, so no line on the host links a client's address to a query. `operator` is the M-4
+  metadata it publishes (`yh_gettransparency`, `transparency.json`). The two hosts of a pair run on
+  two hosts with their own nodes, never on one: one root of two hosts (`per_seed`, each seed key's
+  own `hostname` and `id`, two zones) or two roots (two regions).
+
+A bundler or a host is published by a TLS proxy (Caddy, `proxy_image`) at its `hostname` (an A
+record for the host's address, made by hand; Let's Encrypt over HTTP-01, so ports 443 and 80 to
+`var.yugen_ingress_cidrs`); bodies are capped (bundler 64 MB, host 4 MB) and streamed (a prover may
+long-poll `getbundletemplate`). The services run in host networking on loopback, as the pool does,
+read-only, no capabilities (the proxy keeps `NET_BIND_SERVICE`), each uid refused the instance
+metadata service by an owner rule. Neither starts while the prefix is imported; prefix-check starts
+them. A reset deletes the bundler's work directory and the host's records with the chain.
+
+**Open.** A plain `yugen` (the node alone) is not yet accepted beside a pool, an explorer, a
+lightwallet, an x402 or attestors: those renders do not mount the verifier. Rather than give every
+fastnet host the mounts and the memory, the services of those hosts run on a shared node
+(next section, "Shared nodes"): only the hosts that carry a Yugen node need them. The verifying plan is not published yet: it is the directory `recbench vplan`
+writes (`vpad.bin`, `slot.*`, `vslot-*`; yugen-proof-b2 `docs/b2verify.md`, "Inputs", built as its
+`bench/b2verify-20261124.sh` builds `target/v51b`; `recbench` ships in the tools image), published
+with a `SHA256SUMS` beside it (e.g. on snapshots.ycash.team) and pinned in `bplan`.
+
+## Shared nodes (`rpc_serve`, `node_remote`, `seeds`, `seed_sizes`, `peer_routes`)
+
+A Yugen node needs System B's verifier in memory (about 10 GB) and its plan on disk (about 7 GB).
+Instead of one such node per service host, a few nodes are shared: the services of other hosts reach
+them over RPC (and ZMQ) on a private network. Five settings do it:
+
+- **`rpc_serve = { cidrs, zmq }`** on the serving node's network: ycashd binds its RPC to the host's
+  private address as well as 127.0.0.1 (`-rpcbind`), admits only `cidrs` (`-rpcallowip`; private
+  ranges only, a public one is refused) and, with `zmq`, publishes ZMQ on the private address. The
+  security group opens the RPC port (and the ZMQ port) to `cidrs` only; nothing is ever opened to
+  the internet. Each client logs in with its own credential: `var.rpc_serve_clients` maps a client
+  name to its `USER:PASSWORD` (each from its own secret), and seedctl writes one `rpcauth` line per
+  client (`user:salt$hmac`, the salted HMAC-SHA256 that `share/rpcauth` makes; no password on the
+  host's disk outside the root-only config) into the root-only `NET/rpcauth.env`, which the image
+  adds to `ycash.conf`. The node's own credential stays the random one seedctl makes. To revoke one
+  client, remove its entry (or its secret) and apply the serving root: its login is gone, the others
+  are unchanged; to rotate one, change its secret in the serving root's and the client's
+  environment and apply both. Not beside an explorer, a lightwallet or an x402 host on the same
+  network (their renders carry no client logins).
+- **`node_remote = { host | per_seed, zmq_port, relay_image }`** on a client's network: no node and
+  no chain on that host (no prefix, no P2P port). Its container `ycashd-NET` is a TCP relay (Envoy,
+  `relay_image` by digest, read-only, its own uid) at the node's old address and port (loopback for
+  the pool and a Yugen host; the backend address `.11` for the explorer, the lightwallet and the
+  x402 host), forwarding the RPC port and, with `zmq_port`, the ZMQ port to the remote node's private
+  address. So every service keeps the address it always used, the backend networks stay internal,
+  and only the relay has a route out. `per_seed` gives each host of a root its own node (a Yugen
+  mailbox pair, H0 and H1, on two different nodes). The credential is `var.node_remote_auth` (this
+  client's entry in the serving root's `rpc_serve_clients`), or per host
+  `var.node_remote_auth_per_seed` (a Yugen mailbox pair: H0 and H1 each their own login; every host of
+  the root receives the network config, so H0's host also holds H1's value). seedctl's calls (status, the x402 faucet's addresses and
+  backup) go to the remote node over HTTP, the credential on curl's standard input. An x402 host
+  on a remote node keeps its faucet wallet in that node's wallet: `seedctl x402-backup` exports it
+  into the serving host's export directory.
+- **`seeds = [...]`** on a network: only those hosts of the root run it (and only they are its fixed
+  peers); a host that ran it before stops it and keeps its data (`left.json`, out of boot).
+- **`seed_sizes = { <host> = { instance_type, data_volume_size } }`**: one host of a root larger than
+  the others (the one seed with the Yugen node). The instance type changes with a stop and start;
+  a larger data volume is grown in place and seedctl grows its file system at the next apply.
+- **`peer_routes = { <CIDR> = <pcx-...> }`**: the routes to peered VPCs, in this layer's route
+  table (inline, as its default route, so a peering route made beside it would be removed). The
+  peering connections themselves are the caller's (one per client VPC and serving VPC); the layer's
+  `vpc` output (id, CIDR, route table) and `private_ips` output are what the caller needs for them.
+
+A client needs the serving node to carry what its services need: `insight` (`-txindex
+-insightexplorer`) for the explorer, the lightwallet and the x402 host; ZMQ for the explorer; a
+wallet, `-exportdir` and more RPC threads for the x402 host; `-mineraddress` (and
+`-minetolocalwallet=0`) for a pool, whose templates the node builds. Those go in the serving
+network's `insight` and `extra_args`.
+
 ## Cost estimate
 
 On-demand prices in us-east-1, as of 2026-10. Other regions are within about 20 percent.

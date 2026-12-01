@@ -1,0 +1,93 @@
+# yugen-hostd-image: build the Yugen mailbox / PIR host image (yugen-hostd of lightwalletd-dd) from one public commit and push it to ghcr.io/<owner>/yugen-hostd.
+#
+# In plain words: the testnet Yugen mailbox hosts run yugen-hostd, the Yugen mailbox and PIR host of the lightwalletd repository, from this image (infra/testnet-seeds/nodes, a network's `yugen.host`). It is built inside the image from one commit on lightwalletd's upgrade/yugen (checked through the GitHub API first); nothing of its source is copied here. It runs only when started by hand, from upgrade/vault, and publishes the
+# image on GitHub's container registry with a signed record of how it was built (provenance). The
+# package must be made public once (package settings) so hosts and rented machines can pull it
+# without credentials. Deploys happen elsewhere (ycash-ops takes the printed digest).
+name: yugen-hostd-image
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: full 40-hex commit SHA on the lightwalletd repository's upgrade/yugen
+        type: string
+        default: 924230a950cc814653bb3d42bbd450b343672a7e
+permissions: {}
+concurrency:
+  group: yugen-hostd-image-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/upgrade/vault'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      REPO_OWNER: ${{ github.repository_owner }}
+      SHA: ${{ github.sha }}
+      REF: ${{ inputs.ref }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - name: the inputs and the tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          owner=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "$REF" | grep -qxE '[0-9a-f]{40}' || { echo "ref: a full 40-hex commit SHA" >&2; exit 1; }
+          # compare <commit>...upgrade/yugen: "identical" or "ahead" means the commit is on the branch
+          status=$(gh api "repos/$owner/lightwalletd/compare/$REF...upgrade%2Fyugen" --jq .status)
+          case "$status" in identical|ahead) ;; *) echo "$REF is not on $owner/lightwalletd upgrade/yugen ($status)" >&2; exit 1 ;; esac
+          {
+            echo "image=ghcr.io/$owner/yugen-hostd"
+            echo "tag=ghcr.io/$owner/yugen-hostd:${REF:0:12}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: build and push
+        id: build
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: images/yugen-hostd
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            LWD_COMMIT=${{ inputs.ref }}
+          tags: ${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=yugen-hostd (Yugen mailbox and PIR host)
+            org.opencontainers.image.description=yugen-hostd, the Yugen mailbox and PIR host of lightwalletd-dd, built from one public commit, for the Ycash testnet Yugen mailbox hosts. It logs method names only; testnet use only.
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/blob/upgrade/vault/infra/testnet-seeds/README.md
+            org.opencontainers.image.licenses=MIT
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: digest
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "image: $IMAGE@$DIGEST"
+          {
+            echo "## yugen-hostd-image"
+            echo
+            echo "- tag: \`$TAG\`"
+            echo "- by digest (what a network's yugen.host.image takes): \`$IMAGE@$DIGEST\`"
+            echo "- verify: \`gh attestation verify oci://$IMAGE@$DIGEST -R $GITHUB_REPOSITORY\`"
+          } >> "$GITHUB_STEP_SUMMARY"

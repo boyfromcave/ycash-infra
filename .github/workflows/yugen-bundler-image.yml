@@ -1,0 +1,103 @@
+# yugen-bundler-image: build the Yugen bundler image (yugen-bundlerd and b2verify) from pinned public commits and push it to ghcr.io/<owner>/yugen-bundler.
+#
+# In plain words: a testnet Yugen bundler host runs yugen-bundlerd from this image, and every testnet Yugen node takes System B's verifier (b2verify) out of it (infra/testnet-seeds/nodes, a network's `yugen`; README "The Yugen hosts"). Both are built inside the image from public commits of yugen-bundler and yugen-proof-b2 on their upgrade/yugen branches (checked through the GitHub API first); nothing of their source is copied here. It runs only when started by hand, from upgrade/vault, and publishes the
+# image on GitHub's container registry with a signed record of how it was built (provenance). The
+# package must be made public once (package settings) so hosts and rented machines can pull it
+# without credentials. Deploys happen elsewhere (ycash-ops takes the printed digest).
+name: yugen-bundler-image
+on:
+  workflow_dispatch:
+    inputs:
+      bundler:
+        description: full 40-hex commit SHA on yugen-bundler's upgrade/yugen
+        type: string
+        default: 2863ccda7bb94454b63344475bd89f34c851ac4a
+      proof_b2:
+        description: full 40-hex commit SHA on yugen-proof-b2's upgrade/yugen (b2verify)
+        type: string
+        default: 3e7a5d061285f56ad5941264741248c4bd7f5325
+permissions: {}
+concurrency:
+  group: yugen-bundler-image-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/upgrade/vault'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      REPO_OWNER: ${{ github.repository_owner }}
+      SHA: ${{ github.sha }}
+      BUNDLER: ${{ inputs.bundler }}
+      PROOF_B2: ${{ inputs.proof_b2 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - name: the inputs and the tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          owner=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "$BUNDLER" | grep -qxE '[0-9a-f]{40}' || { echo "bundler: a full 40-hex commit SHA" >&2; exit 1; }
+          # compare <commit>...upgrade/yugen: "identical" or "ahead" means the commit is on the branch
+          status=$(gh api "repos/$owner/yugen-bundler/compare/$BUNDLER...upgrade%2Fyugen" --jq .status)
+          case "$status" in identical|ahead) ;; *) echo "$BUNDLER is not on $owner/yugen-bundler upgrade/yugen ($status)" >&2; exit 1 ;; esac
+          echo "$PROOF_B2" | grep -qxE '[0-9a-f]{40}' || { echo "proof_b2: a full 40-hex commit SHA" >&2; exit 1; }
+          # compare <commit>...upgrade/yugen: "identical" or "ahead" means the commit is on the branch
+          status=$(gh api "repos/$owner/yugen-proof-b2/compare/$PROOF_B2...upgrade%2Fyugen" --jq .status)
+          case "$status" in identical|ahead) ;; *) echo "$PROOF_B2 is not on $owner/yugen-proof-b2 upgrade/yugen ($status)" >&2; exit 1 ;; esac
+          {
+            echo "image=ghcr.io/$owner/yugen-bundler"
+            echo "tag=ghcr.io/$owner/yugen-bundler:${BUNDLER:0:12}-${PROOF_B2:0:12}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: build and push
+        id: build
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: images/yugen-bundler
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            BUNDLER_COMMIT=${{ inputs.bundler }}
+            PROOF_B2_COMMIT=${{ inputs.proof_b2 }}
+          tags: ${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=yugen-bundler (yugen-bundlerd, b2verify)
+            org.opencontainers.image.description=The Yugen bundling node (yugen-bundlerd) and the System B node-proof verifier (b2verify), built from public commits of yugen-bundler and yugen-proof-b2, for the Ycash testnet Yugen hosts. Testnet use only; it holds no key.
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/blob/upgrade/vault/infra/testnet-seeds/README.md
+            org.opencontainers.image.licenses=MIT
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: digest
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "image: $IMAGE@$DIGEST"
+          {
+            echo "## yugen-bundler-image"
+            echo
+            echo "- tag: \`$TAG\`"
+            echo "- by digest (what a network's yugen.tools_image takes): \`$IMAGE@$DIGEST\`"
+            echo "- verify: \`gh attestation verify oci://$IMAGE@$DIGEST -R $GITHUB_REPOSITORY\`"
+          } >> "$GITHUB_STEP_SUMMARY"

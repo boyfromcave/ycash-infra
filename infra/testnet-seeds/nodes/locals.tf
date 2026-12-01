@@ -88,8 +88,15 @@ locals {
       # (the node's default, 4, covers the default concurrency of 2)
       n.pool == null ? "" : n.pool.per_miner && n.pool.coinbase_concurrency > 2 ? "-rpcthreads=${n.pool.coinbase_concurrency + 2}" : "",
       n.explorer == null && n.lightwallet == null ? "" : "-disablewallet",
-    n.x402 == null ? "" : "-exportdir=/var/lib/ycash/export -rpcthreads=8 -rpcworkqueue=64"])))
-    peers = [for s in local.seed_keys : format("%s:%d", var.seeds[s].public_ip, n.p2p_port)]
+      n.x402 == null ? "" : "-exportdir=/var/lib/ycash/export -rpcthreads=8 -rpcworkqueue=64",
+      # a Yugen node: System B's verifier and its verifying plan, mounted read-only at these paths by
+      # seedctl-yugen (README.md, "The Yugen hosts"); a bundler's node answers it and its own wallet-less
+      # template calls (more RPC threads)
+      n.yugen == null ? "" : "-yugenb2verify=/opt/yugen/bin/b2verify -yugenbplan=/opt/yugen/bplan",
+      # (a shared bundler node, rpc_serve, keeps its wallet: an x402 host on it keeps its faucet there)
+      try(n.yugen.bundler, null) == null ? "" : n.rpc_serve == null ? "-disablewallet -rpcthreads=8 -rpcworkqueue=64" : "-rpcthreads=8 -rpcworkqueue=64",
+    try(n.yugen.host, null) == null ? "" : "-disablewallet"])))
+    peers = [for s in local.seed_keys : format("%s:%d", var.seeds[s].public_ip, n.p2p_port) if n.seeds == null || contains(coalesce(n.seeds, []), s)]
     # The yolo pool beside this network's node (files/seedctl render), or null. The per-miner fields
     # appear only with per_miner, and min_block_interval only when above 0, so a pool without them
     # keeps exactly the config it had before.
@@ -105,7 +112,8 @@ locals {
       n.pool.min_block_interval > 0 ? { min_block_interval = n.pool.min_block_interval } : {},
     n.pool.quote == null ? {} : { quote = { image = n.pool.quote.image, poll_seconds = n.pool.quote.poll_seconds } })
     # a light attestor host has no node, so no chain to bootstrap
-    prefix = n.testnet && n.bootstrap && var.prefix != null && try(n.attestors.backend, "node") != "lightwalletd" ? {
+    # (nor a host on a remote node: node_remote)
+    prefix = n.testnet && n.bootstrap && var.prefix != null && try(n.attestors.backend, "node") != "lightwalletd" && n.node_remote == null ? {
       base_url    = local.profile_prefix[n.profile].base_url
       sums_sha256 = local.profile_prefix[n.profile].sums_sha256
       last_height = local.profile_prefix[n.profile].last_height
@@ -114,7 +122,34 @@ locals {
     } : null
     },
     n.insight ? { insight = true } : {},
-    n.zmq != null || n.explorer != null ? { zmq_port = coalesce(n.zmq, 28332) } : {},
+    n.zmq != null || n.explorer != null || try(n.rpc_serve.zmq, false) ? { zmq_port = coalesce(n.zmq, 28332) } : {},
+    # hosts, rpc_serve and node_remote appear only when set, as the options above (README.md,
+    # "Shared nodes"): the hosts of this root that run the network (seedctl leaves it out elsewhere);
+    # a shared node's clients and credential; a client's remote node, relay and credential.
+    n.seeds == null ? {} : { hosts = sort(n.seeds) },
+    n.rpc_serve == null ? {} : { rpc_serve = {
+      cidrs = n.rpc_serve.cidrs
+      zmq   = n.rpc_serve.zmq
+      # one login per client (rpcauth on the node; seedctl hashes each), so one can be revoked alone
+      clients = [for c in sort(keys(var.rpc_serve_clients)) : {
+        name     = c
+        user     = split(":", var.rpc_serve_clients[c])[0]
+        password = join(":", slice(split(":", var.rpc_serve_clients[c]), 1, length(split(":", var.rpc_serve_clients[c]))))
+      }]
+    } },
+    n.node_remote == null ? {} : { node_remote = merge({
+      relay_image = n.node_remote.relay_image
+      rpc_port    = n.rpc_port
+      user        = split(":", var.node_remote_auth)[0]
+      password    = join(":", slice(split(":", var.node_remote_auth), 1, length(split(":", var.node_remote_auth))))
+      }, n.node_remote.host != "" ? { host = n.node_remote.host } : {},
+      # a host of this root with its own login (a Yugen mailbox pair: H0 and H1 each revocable alone)
+      length(var.node_remote_auth_per_seed) == 0 ? {} : { auth_per_seed = { for s, a in var.node_remote_auth_per_seed : s => {
+        user     = split(":", a)[0]
+        password = join(":", slice(split(":", a), 1, length(split(":", a))))
+      } } },
+      length(n.node_remote.per_seed) > 0 ? { per_seed = n.node_remote.per_seed } : {},
+    n.node_remote.zmq_port == null ? {} : { zmq_port = n.node_remote.zmq_port }) },
     # The explorer beside this network's node (files/seedctl render_explorer).
     # p2p_inbound appears only when true, and pools (the value-pools page) only when set, so an
     # explorer without them keeps the config it had before.
@@ -169,6 +204,18 @@ locals {
       facilitator_mem_limit_mb = n.x402.facilitator_mem_limit_mb
       faucet_mem_limit_mb      = n.x402.faucet_mem_limit_mb
       shielded                 = n.x402.shielded
+    } },
+    # The Yugen node and its service, a bundler or a mailbox host (files/seedctl-yugen).
+    n.yugen == null ? {} : { yugen = {
+      tools_image = n.yugen.tools_image
+      bplan       = n.yugen.bplan
+      proxy_image = n.yugen.proxy_image
+      acme_email  = var.yugen_acme_email
+      bundler = n.yugen.bundler == null ? null : merge(n.yugen.bundler, {
+        auth    = var.yugen_bundler_auth
+        network = 1 # the leaf statement's network byte: 1 = testnet (yugen-bundlerd --network)
+      })
+      host = n.yugen.host
     } },
     # The price attestor seats on this network (files/seedctl-attest). Only the public half of each seat
     # (seq, member key): the keys reach the host by other means (README.md, "The attestors").

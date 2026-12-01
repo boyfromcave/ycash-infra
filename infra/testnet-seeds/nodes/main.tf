@@ -28,6 +28,11 @@ locals {
   repo_root = "${path.module}/../../.."
   setup_sh  = file("${path.module}/files/setup.sh")
   seedctl   = file("${path.module}/files/seedctl")
+  # The first-boot copy in user_data, without its full-line comments (the shebang kept): EC2 caps
+  # user_data at 16 KB, and the deploy workflow installs the full file (the seedctl output) before
+  # every run, so the comments reach every host anyway. seedctl has no here-document line that
+  # starts with "#".
+  seedctl_boot = join("\n", [for l in split("\n", local.seedctl) : l if startswith(l, "#!") || !startswith(trimspace(l), "#")])
   # the prefix tools: seedctl uses them for any network with a prefix (the chart's own scripts)
   restore_sh = var.prefix == null ? "" : file("${local.repo_root}/charts/ycash-testnet/files/prefix-restore.sh")
   frame_py   = var.prefix == null ? "" : file("${local.repo_root}/bundles/prefix/import/frame.py")
@@ -37,13 +42,14 @@ locals {
   # than in user_data, which EC2 caps at 16 KB and which setup.sh and seedctl fill: the prefix tools,
   # and for an explorer seedctl's explorer half and, in build mode, the Inzyght build context; for a
   # lightwallet seedctl's lightwallet half; for an x402 host seedctl's x402 half; for a pool with
-  # quotes seedctl's quote half; for attestors seedctl's attest half.
+  # quotes seedctl's quote half; for attestors seedctl's attest half; for a Yugen node seedctl's yugen half.
   any_explorer = anytrue([for k, n in local.enabled : n.explorer != null])
   any_build    = anytrue([for k, n in local.enabled : try(n.explorer.build, null) != null])
   any_lw       = anytrue([for k, n in local.enabled : n.lightwallet != null])
   any_x4       = anytrue([for k, n in local.enabled : n.x402 != null])
   any_quote    = anytrue([for k, n in local.enabled : try(n.pool.quote, null) != null])
   any_attest   = anytrue([for k, n in local.enabled : n.attestors != null])
+  any_yugen    = anytrue([for k, n in local.enabled : n.yugen != null])
   host_files = merge(
     var.prefix == null ? {} : {
       "prefix-restore.sh" = { mode = "0755", content = local.restore_sh }
@@ -55,6 +61,7 @@ locals {
     local.any_x4 ? { "seedctl-x402" = { mode = "0644", content = file("${path.module}/files/seedctl-x402") } } : {},
     local.any_quote ? { "seedctl-quote" = { mode = "0644", content = file("${path.module}/files/seedctl-quote") } } : {},
     local.any_attest ? { "seedctl-attest" = { mode = "0644", content = file("${path.module}/files/seedctl-attest") } } : {},
+    local.any_yugen ? { "seedctl-yugen" = { mode = "0644", content = file("${path.module}/files/seedctl-yugen") } } : {},
   )
 
   # /opt/ycash-seed/seed.env: the host's own settings only (no network, no image). Every value is
@@ -71,7 +78,7 @@ locals {
     write_files = [
       { path = "/opt/ycash-seed/seed.env", permissions = "0644", content = local.seed_env[k] },
       { path = "/opt/ycash-seed/setup.sh", permissions = "0755", content = local.setup_sh },
-      { path = "/opt/ycash-seed/seedctl", permissions = "0755", content = local.seedctl },
+      { path = "/opt/ycash-seed/seedctl", permissions = "0755", content = local.seedctl_boot },
     ]
     runcmd = [["/opt/ycash-seed/setup.sh"]]
   } }
@@ -125,7 +132,7 @@ resource "aws_ebs_volume" "data" {
   for_each = var.seeds
 
   availability_zone = local.zone_of[each.key]
-  size              = var.data_volume_size
+  size              = coalesce(try(var.seed_sizes[each.key].data_volume_size, null), var.data_volume_size)
   type              = "gp3"
   encrypted         = true
   kms_key_id        = var.kms_key_id
@@ -136,7 +143,7 @@ resource "aws_instance" "seed" {
   for_each = var.seeds
 
   ami                  = local.ami
-  instance_type        = var.instance_type
+  instance_type        = coalesce(try(var.seed_sizes[each.key].instance_type, null), var.instance_type)
   iam_instance_profile = aws_iam_instance_profile.seed.name
   ebs_optimized        = true
   # Basic (5-minute) metrics only: detailed monitoring would add about $2/month per seed for a
@@ -179,6 +186,10 @@ resource "aws_instance" "seed" {
     # replaces every host at once. A host whose data volume is replaced is replaced with it.
     ignore_changes       = [ami, user_data_base64]
     replace_triggered_by = [aws_ebs_volume.data[each.key].id]
+    precondition {
+      condition     = alltrue([for k in keys(var.seed_sizes) : contains(keys(var.seeds), k)])
+      error_message = "seed_sizes: every key must be a host of var.seeds."
+    }
     precondition {
       condition     = length(base64gzip(local.cloud_config[each.key])) * 3 / 4 <= 16384
       error_message = "user_data is over EC2's 16 KB limit."

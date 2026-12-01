@@ -39,12 +39,21 @@
 # only). apply, reset, stop, sync and boot act on both containers together; status adds a `pool` field.
 # A pool with a `quote` also runs the Yellowback quote agent: seedctl-quote, beside this file.
 #
+# Shared nodes (README.md, "Shared nodes"): a config with `rpc_serve` opens the node's RPC (and
+# ZMQ) on the host's private address to peered VPCs only, one rpcauth login per client (the
+# clients' credentials in the config, hashed here into NET/rpcauth.env; the node's own credential
+# stays the local random one, so removing a client's entry revokes that client alone); a
+# config with `node_remote` runs no node: its container ycashd-NET is a TCP relay (Envoy) to that
+# remote node, at the address and port the services always used, and ycash-cli calls (status, the
+# halves) go to the remote node over HTTP. A config with `hosts` runs only on the hosts it names.
+#
 # The other halves, beside this file, each with its own header: `explorer` seedctl-explorer,
-# `lightwallet` seedctl-lightwallet, `x402` seedctl-x402, `attestors` seedctl-attest.
+# `lightwallet` seedctl-lightwallet, `x402` seedctl-x402, `attestors` seedctl-attest, `yugen` seedctl-yugen.
 #
 # Layout: /srv/ycash-data (the data volume) holds per network NET/node (the datadir, mounted at
 # /var/lib/ycash), NET/rpc.env (its RPC credential, made here, never leaves the host) and
-# NET/applied.json (the config it last applied), plus prefix-cache/ (the verified prefix, shared).
+# NET/applied.json (the config it last applied), a shared node's NET/rpcauth.env (its clients'
+# salted HMACs, root only), plus prefix-cache/ (the verified prefix, shared).
 # /opt/ycash-seed/net/NET holds the rendered compose file and environment (root disk, re-rendered).
 set -euo pipefail
 R=${SEEDCTL_ROOT:-}          # empty on a host; a scratch directory in the offline test (tests/seedctl.sh)
@@ -91,12 +100,33 @@ check_config() { # file name
       and ((.pool.min_block_interval // 0) | type == "number" and . >= 0 and . <= 300 and . == floor)))
     and ((.insight // false) | type == "boolean")
     and (.zmq_port == null or (.zmq_port | type == "number" and . >= 1024 and . <= 65535 and . == floor))
+    and (.hosts == null or (.hosts | type == "array" and length >= 1 and all(test("^[a-z0-9-]{1,32}$"))))
+    and (.rpc_serve == null or (
+      (.node_remote == null)
+      and (.rpc_serve.cidrs | type == "array" and length >= 1
+        and all(test("^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)[0-9.]+/[0-9]{1,2}$")))
+      and (.rpc_serve.zmq | type == "boolean")
+      and (.rpc_serve.clients | type == "array" and length >= 1
+        and all((.name | test("^[a-z0-9-]{1,32}$")) and (.user | test("^[A-Za-z0-9._-]{1,32}$")) and .user != "seed"
+          and (.password | test("^[A-Za-z0-9._~-]{24,128}$")))
+        and (map(.user) | unique | length) == length)))
+    and (.node_remote == null or (
+      (.prefix == null) and (.network == "testnet")
+      and (.node_remote.relay_image | test("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$"))
+      and ([.node_remote.host // empty, (.node_remote.per_seed // {})[]]
+        | length >= 1 and all(test("^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)[0-9]{1,3}\\.[0-9]{1,3}(\\.[0-9]{1,3})?$")))
+      and (.node_remote.rpc_port | type == "number")
+      and (.node_remote.zmq_port == null or (.node_remote.zmq_port | type == "number" and . >= 1024 and . <= 65535 and . == floor))
+      and ([.node_remote, (.node_remote.auth_per_seed // {})[]] | map(select(.user != ""))
+        | length >= 1 and all((.user | test("^[A-Za-z0-9._-]{1,32}$")) and (.password | test("^[A-Za-z0-9._~-]{24,128}$"))))))
   ' "$1" >/dev/null || die "config for $2 is not valid"
+  if nr_of "$1" && on_host "$1" && [ -z "$(nr_host "$1")" ]; then die "config for $2: node_remote names no address for this host ($SEED_NAME)"; fi
   if ex_of "$1"; then need_explorer; explorer_check "$1" "$2"; fi
   if lw_of "$1"; then need_lightwallet; lightwallet_check "$1" "$2"; fi
   if x4_of "$1"; then need_x402; x402_check "$1" "$2"; fi
   if qt_of "$1"; then need_half quote; quote_check "$1" "$2"; fi
   if at_of "$1"; then need_half attest; attest_check "$1" "$2"; fi
+  if yg_of "$1"; then need_half yugen; yugen_check "$1" "$2"; fi
 }
 
 # seedctl-explorer, seedctl-lightwallet and seedctl-x402: from the deploy workflow (install-files;
@@ -106,6 +136,19 @@ lw_of() { [ "$(cfg "$1" '.lightwallet != null' 2>/dev/null)" = true ]; }   # con
 x4_of() { [ "$(cfg "$1" '.x402 != null' 2>/dev/null)" = true ]; }   # config file
 qt_of() { [ "$(cfg "$1" '.pool.quote != null' 2>/dev/null)" = true ]; }   # config file
 at_of() { [ "$(cfg "$1" '.attestors != null' 2>/dev/null)" = true ]; }   # config file
+yg_of() { [ "$(cfg "$1" '.yugen != null' 2>/dev/null)" = true ]; }
+rs_of() { [ "$(cfg "$1" '.rpc_serve != null' 2>/dev/null)" = true ]; }     # config file: a shared node
+nr_of() { [ "$(cfg "$1" '.node_remote != null' 2>/dev/null)" = true ]; }   # config file: no node, a relay
+nr_host() { jq -r --arg s "$SEED_NAME" '.node_remote.per_seed[$s] // .node_remote.host // empty' "$1"; }   # file
+on_host() { jq -e --arg s "$SEED_NAME" '.hosts == null or (.hosts | index($s) != null)' "$1" >/dev/null 2>&1; }   # file
+# The host's own address in its VPC (a shared node's RPC and ZMQ bind it): seed.env's PRIVATE_IP when
+# set (the offline test), else the source address of the route into the private range.
+private_ip() {
+  local ip=${PRIVATE_IP:-}
+  [ -n "$ip" ] || ip=$(ip -4 route get 10.255.255.254 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "no private address on this host"
+  echo "$ip"
+}
 # shellcheck disable=SC2046
 at_rm() { docker rm -f "attsub-$1" $(docker ps -aq --filter "name=^attest-[0-9]+-$1\$" 2>/dev/null) >/dev/null 2>&1 || true; }
 at_light_of() { [ "$(cfg "$1" '.attestors.backend // "node"' 2>/dev/null)" = lightwalletd ]; }   # config file: no node
@@ -135,9 +178,99 @@ cfg() { jq -r "$2" "$1"; }   # file filter
 
 cli() { # net args...: ycash-cli in the network's container, against its own RPC port
   local net=$1; shift
-  local a; a=$(cfg "$D/$net/applied.json" .node_args 2>/dev/null || true)
+  local a f="$D/$net/applied.json"
+  [ -e "$f" ] || f="$D/$net/desired.json"
+  if nr_of "$f"; then rcli "$net" "$f" "$@"; return; fi
+  a=$(cfg "$D/$net/applied.json" .node_args 2>/dev/null || true)
   # shellcheck disable=SC2086
   docker exec "ycashd-$net" ycash-cli -datadir=/var/lib/ycash -conf=/var/lib/ycash/ycash.conf $a "$@"
+}
+
+# cli on a host with node_remote: one JSON-RPC call to the remote node over the private network, with
+# ycash-cli's output (a string bare, anything else as JSON; each argument as JSON when it parses,
+# else a string). The credential goes to curl on stdin, never on a command line.
+rcli() { # net file method args...
+  local net=$1 f=$2 m=$3 params body out
+  shift 3
+  params=$(jq -cn '$ARGS.positional | map(. as $a | try ($a | fromjson) catch $a)' --args "$@")
+  body=$(jq -cn --arg m "$m" --argjson p "$params" '{jsonrpc: "1.0", id: "seedctl", method: $m, params: $p}')
+  # shellcheck source=/dev/null
+  out=$( { . "$D/$net/rpc.env"; printf 'user = "%s:%s"\n' "$YCASHD_RPC_USER" "$YCASHD_RPC_PASSWORD"; } \
+    | curl -sS --max-time 120 -K - -H 'content-type: text/plain;' --data-binary "$body" \
+      "http://$(nr_host "$f"):$(cfg "$f" .node_remote.rpc_port)/") || return 1
+  if ! jq -e '.error == null' <<<"$out" >/dev/null 2>&1; then
+    jq -r '.error.message // .error // .' <<<"$out" >&2 2>/dev/null || true
+    return 1
+  fi
+  jq -r '.result' <<<"$out"
+}
+
+# The relay that stands in for the node on a host with node_remote (Envoy, TCP only): the RPC port and,
+# with node_remote.zmq_port, the ZMQ port (listening on the config's zmq_port), each to the remote
+# node's private address. Rendered beside the compose file; the relay reads it at start (install_conf).
+relay_envoy() { # file listen-address
+  local f=$1 la=$2 host rpc zr zl
+  host=$(nr_host "$f"); rpc=$(cfg "$f" .node_remote.rpc_port); zr=$(cfg "$f" '.node_remote.zmq_port // empty')
+  printf '# rendered by seedctl: the relay to the shared node %s (README.md, "Shared nodes")\nstatic_resources:\n  listeners:\n' "$host"
+  relay_listener rpc "$la" "$rpc" 3600s
+  if [ -n "$zr" ]; then zl=$(cfg "$f" ".zmq_port // $zr"); relay_listener zmq "$la" "$zl" 0s; fi
+  printf '  clusters:\n'
+  relay_cluster rpc "$host" "$rpc"
+  [ -z "$zr" ] || relay_cluster zmq "$host" "$zr"
+}
+relay_listener() { # name address port idle-timeout (0s: none; a ZMQ subscription is idle between blocks)
+  cat <<YAML
+  - name: $1
+    address: { socket_address: { address: "$2", port_value: $3 } }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: $1
+          cluster: $1
+          idle_timeout: $4
+YAML
+}
+relay_cluster() { # name address port
+  cat <<YAML
+  - name: $1
+    type: STATIC
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: $1
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: "$2", port_value: $3 } } } }] }]
+YAML
+}
+
+# The relay's compose service, in the node's place: service ycashd, container ycashd-NET, so every
+# service's depends_on and the halves' status read it as before. NETWORKS is the service's network
+# block as the node's was (the halves' backend and edge), or empty for host networking (on loopback:
+# the pool and a Yugen host reach 127.0.0.1:RPC as before).
+UID_RELAY=2013               # Envoy runs as this uid, not root
+relay_service() { # net file networks-yaml
+  local net=$1 f=$2 R="$O/net/$1" la=0.0.0.0 nw
+  if [ -z "$3" ]; then la=127.0.0.1; nw="    network_mode: host"; imds_guard "$UID_RELAY"; else nw=$3; fi
+  mkdir -p "$R"
+  relay_envoy "$f" "$la" > "$R/relay.yaml.new"
+  chmod 0644 "$R/relay.yaml.new"; install_conf "$net" ycashd "$R/relay.yaml.new" "$R/relay.yaml"
+  cat <<YAML
+  ycashd:
+    image: $(cfg "$f" .node_remote.relay_image)
+    container_name: ycashd-$net
+    restart: unless-stopped
+    user: "$UID_RELAY:$UID_RELAY"
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["envoy", "-c", "/etc/envoy/relay.yaml", "--disable-hot-restart", "--log-level", "warn"]
+    volumes: ["$R/relay.yaml:/etc/envoy/relay.yaml:ro"]
+$nw
+    mem_limit: 128m
+    stop_grace_period: 10s
+    logging: { driver: json-file, options: { max-size: 20m, max-file: "3" } }
+YAML
 }
 
 # One `docker inspect -f` value of a container, or DEFAULT when it has none: for a missing container
@@ -154,9 +287,26 @@ dinspect() { # format container default
 # are added while a framed prefix waits to be imported; ZMQ (zmq_port) only after that. An
 # explorer's node: RPC for its backend network, ZMQ on its backend address (seedctl-explorer); a
 # lightwallet's likewise (seedctl-lightwallet), and an x402 host's (seedctl-x402).
+# A shared node's clients, one rpcauth line each (user:salt$hmac, as share/rpcauth makes them: the
+# HMAC-SHA256 of the password keyed by the salt) in NET/rpcauth.env, root only: the image writes
+# YCASHD_CONF_EXTRA into ycash.conf. Compose reads a single-quoted value literally, newlines and $
+# included; the file is never sourced. The salt is fixed per network and user, so an unchanged
+# client list writes the same file and recreates nothing.
+rpcauth_env() { # net file
+  local net=$1 f=$2 name user pw salt mac lines=""
+  while IFS=$'\t' read -r name user pw; do
+    salt=$(printf 'rpcauth:%s:%s' "$net" "$user" | openssl dgst -sha256 -r | cut -c1-32)
+    mac=$(printf '%s' "$pw" | openssl dgst -sha256 -hmac "$salt" -r | cut -d' ' -f1)
+    lines="$lines${lines:+$'\n'}rpcauth=$user:$salt\$$mac"
+    log "$net: RPC client $name ($user)"
+  done < <(jq -r '.rpc_serve.clients[] | [.name, .user, .password] | @tsv' "$f")
+  (umask 077; printf "YCASHD_CONF_EXTRA='%s'\n" "$lines" > "$D/$net/rpcauth.env.new")
+  if cmp -s "$D/$net/rpcauth.env.new" "$D/$net/rpcauth.env"; then rm -f "${D:?}/${net:?}/rpcauth.env.new"; else mv -f "$D/$net/rpcauth.env.new" "$D/$net/rpcauth.env"; fi
+}
+
 render() { # net file
   local net=$1 f=$2 N="$D/$1/node" R="$O/net/$1"
-  local p2p rpc args p lb="" zmq="" zp ex lw x4 insight=0 bind=127.0.0.1 allow=127.0.0.1 zb=127.0.0.1
+  local p2p rpc args p lb="" zmq="" zp ex lw x4 yv insight=0 bind=127.0.0.1 allow=127.0.0.1 zb=127.0.0.1
   if at_light_of "$f"; then mkdir -p "$R"; rm -f "$R/node.env"; need_half attest; render_attestors "$net" "$f"; return 0; fi
   p2p=$(cfg "$f" .p2p_port); rpc=$(cfg "$f" .rpc_port)
   ex=$(cfg "$f" '.explorer != null'); lw=$(cfg "$f" '.lightwallet != null'); x4=$(cfg "$f" '.x402 != null')
@@ -168,6 +318,12 @@ render() { # net file
   # an x402 host's node: RPC for the API, the facilitator and the faucet (three addresses), never the proxy
   if [ "$x4" = true ]; then need_x402; bind=$X4_BACKEND.11; allow=$X4_RPC_ALLOW; zb=$X4_BACKEND.11; fi
   args="-port=$p2p -externalip=$EXTERNAL_IP $(cfg "$f" .node_args)"
+  # a shared node: RPC on the private address too (ycashd adds it to the conf's 127.0.0.1), admitted
+  # from the peered CIDRs only; ZMQ (with rpc_serve.zmq) on the private address
+  if rs_of "$f"; then
+    args="$args -rpcbind=$(private_ip)"; allow="$allow $(cfg "$f" '.rpc_serve.cidrs | join(" ")')"
+    [ "$(cfg "$f" .rpc_serve.zmq)" != true ] || zb=$(private_ip)
+  fi
   # a lightwallet's or an x402 host's node binds its RPC to its backend address (rpcbind in
   # ycash.conf) and to loopback (ycash-cli in the container, status), never 0.0.0.0: ycashd adds this
   # -rpcbind to the conf's
@@ -203,7 +359,13 @@ ENV
     render_lightwallet "$net" "$f" "$lb"
   elif [ "$x4" = true ]; then
     render_x402 "$net" "$f" "$lb"
+  elif nr_of "$f"; then
+    rm -f "${R:?}/node.env"
+    { printf 'name: ycash-%s\nservices:\n' "$net"; relay_service "$net" "$f" ""; } > "$R/compose.yaml.new"
+    mv -f "$R/compose.yaml.new" "$R/compose.yaml"
   else
+    yv=""
+    if yg_of "$f"; then need_half yugen; yugen_tools "$net" "$f"; yv=$(yugen_node_volumes "$f"); fi
     cat > "$R/compose.yaml" <<YAML
 name: ycash-$net
 services:
@@ -212,13 +374,14 @@ services:
     container_name: ycashd-$net
     restart: unless-stopped
     network_mode: host
-    env_file: [$D/$net/rpc.env, $R/node.env]
-    volumes: ["$N:/var/lib/ycash"]
+    env_file: [$D/$net/rpc.env, $R/node.env$(if rs_of "$f"; then printf ', %s' "$D/$net/rpcauth.env"; fi)]
+    volumes: ["$N:/var/lib/ycash"$yv]
     stop_grace_period: 180s
     logging: { driver: json-file, options: { max-size: 50m, max-file: "4" } }
 YAML
   fi
   [ "$(cfg "$f" .pool)" != null ] && render_pool "$net" "$f"
+  if yg_of "$f"; then render_yugen "$net" "$f" "$lb"; fi
   if at_of "$f"; then need_half attest; render_attestors "$net" "$f"; fi
   return 0
 }
@@ -403,6 +566,16 @@ wait_rpc() { # net seconds
   return 1
 }
 
+# A data volume made larger in place (seed_sizes): grow its file system, online (a no-op when it
+# already fills the volume). Not in the offline test.
+grow_data() {
+  local dev
+  [ -z "$R" ] || return 0
+  dev=$(findmnt -no SOURCE "$D" 2>/dev/null) || return 0
+  [ -n "$dev" ] || return 0
+  resize2fs "$dev" >/dev/null 2>&1 || log "warning: resize2fs $dev did not run"
+}
+
 apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   local net=$1 N="$D/$1/node" tmp xb
   valid_name "$net"
@@ -410,18 +583,36 @@ apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   tmp="$D/$net/desired.json"
   [ "$2" = - ] || decode_to "$2" "$tmp"
   check_config "$tmp" "$net"
+  # a network this host does not run (hosts): stopped if it ran here, its data kept, and out of boot
+  if ! on_host "$tmp"; then
+    log "$net: not on this host ($SEED_NAME is not in its hosts)"
+    if [ -e "$D/$net/applied.json" ]; then stop "$net"; mv -f "$D/$net/applied.json" "$D/$net/left.json"; fi
+    rm -f "${tmp:?}"; return 0
+  fi
+  grow_data
   # an explorer's, a lightwallet's or an x402 host's config carries the certificate contact: root
   # only (applied.json keeps the mode)
-  if ex_of "$tmp" || lw_of "$tmp" || x4_of "$tmp"; then chmod 0600 "$tmp"; fi
+  if ex_of "$tmp" || lw_of "$tmp" || x4_of "$tmp" || rs_of "$tmp" || nr_of "$tmp"; then chmod 0600 "$tmp"; fi
   mkdir -p "$N"
-  if [ ! -s "$D/$net/rpc.env" ]; then
+  # the node's credential: a remote node's (node_remote: this host's login there) from the config;
+  # otherwise made here once, never leaving the host. A shared node (rpc_serve) keeps its own local
+  # one too (a credential from an older config, not seed's, is replaced) and admits its clients
+  # by rpcauth (rpcauth_env).
+  if nr_of "$tmp"; then
+    (umask 077; jq -r --arg s "$SEED_NAME" '(.node_remote.auth_per_seed[$s] // .node_remote) | "YCASHD_RPC_USER=\(.user)\nYCASHD_RPC_PASSWORD=\(.password)"' "$tmp" > "$D/$net/rpc.env.new")
+    grep -qx 'YCASHD_RPC_USER=..*' "$D/$net/rpc.env.new" || { rm -f "${D:?}/${net:?}/rpc.env.new"; die "$net: node_remote has no login for this host ($SEED_NAME)"; }
+    if cmp -s "$D/$net/rpc.env.new" "$D/$net/rpc.env"; then rm -f "${D:?}/${net:?}/rpc.env.new"; else mv -f "$D/$net/rpc.env.new" "$D/$net/rpc.env"; fi
+  elif [ ! -s "$D/$net/rpc.env" ] || ! grep -qx 'YCASHD_RPC_USER=seed' "$D/$net/rpc.env"; then
     (umask 077; printf 'YCASHD_RPC_USER=seed\nYCASHD_RPC_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$D/$net/rpc.env")
   fi
-  job_phase "preparing the chain (prefix download and framing when the datadir is empty)"
-  bootstrap "$net" "$tmp"
-  # an x402 host's faucet wallet, moved aside by a reset, returns once the bootstrap has seen the
-  # empty datadir (seedctl-x402)
-  if x4_of "$tmp"; then need_x402; x402_restore_wallet "$net"; fi
+  if rs_of "$tmp"; then rpcauth_env "$net" "$tmp"; else rm -f "${D:?}/${net:?}/rpcauth.env"; fi
+  if ! nr_of "$tmp"; then
+    job_phase "preparing the chain (prefix download and framing when the datadir is empty)"
+    bootstrap "$net" "$tmp"
+    # an x402 host's faucet wallet, moved aside by a reset, returns once the bootstrap has seen the
+    # empty datadir (seedctl-x402); with node_remote the wallet is the remote node's
+    if x4_of "$tmp"; then need_x402; x402_restore_wallet "$net"; fi
+  fi
   if at_of "$tmp"; then need_half attest; attest_restore "$net" "$tmp"; fi
   # An Inzyght image that does not build keeps Inzyght down, never the node: the rest starts and
   # apply fails at the end, naming the reason (status shows it too).
@@ -441,7 +632,7 @@ apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   elif wait_rpc "$net" 900; then
     log "$net up: $(cfg "$D/$net/applied.json" .image), $EXTERNAL_IP:$(cfg "$D/$net/applied.json" .p2p_port)"
   else
-    die "$net: RPC did not answer within 15 minutes (docker logs ycashd-$net)"
+    die "$net: RPC did not answer within 15 minutes (docker logs ycashd-$net$(if nr_of "$D/$net/applied.json"; then echo "; the relay to $(nr_host "$D/$net/applied.json"): its security group, the peering route, the credential"; fi))"
   fi
   if [ "$(cfg "$D/$net/applied.json" .pool)" != null ]; then
     # yolo answers its status page at once; it serves work only once the node is synced with a peer
@@ -452,6 +643,7 @@ apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   fi
   qt_of "$D/$net/applied.json" || { docker rm -f "quote-$net" >/dev/null 2>&1 || true; rm -f "$D/$net/quote.toml"; }
   if at_of "$D/$net/applied.json"; then attest_prune "$net" "$D/$net/applied.json"; else at_rm "$net"; fi
+  if yg_of "$D/$net/applied.json"; then need_half yugen; yugen_up "$net"; else docker rm -f "bundler-$net" "yhost-$net" "yproxy-$net" >/dev/null 2>&1 || true; fi
   if ex_of "$D/$net/applied.json"; then job_phase "waiting for the explorer"; explorer_up "$net"
   elif [ -d "$D/$net/explorer" ]; then
     docker rm -f "postgres-$net" "inzyght-$net" "proxy-$net" "pools-$net" >/dev/null 2>&1 || true   # an explorer removed from the config
@@ -475,14 +667,14 @@ reset() { # net config-b64
   log "$net: RESET: stopping and deleting its chain"
   if [ -e "$O/net/$net/compose.yaml" ]; then compose "$net" down --timeout 180 || true; fi
   docker rm -f "ycashd-$net" "yolo-$net" "quote-$net" "postgres-$net" "inzyght-$net" "proxy-$net" "pools-$net" "lightwalletd-$net" "grpcweb-$net" "lwproxy-$net" \
-    "facilitator-$net" "x402api-$net" "faucet-$net" "x402proxy-$net" >/dev/null 2>&1 || true
+    "facilitator-$net" "x402api-$net" "faucet-$net" "x402proxy-$net" "bundler-$net" "yhost-$net" "yproxy-$net" >/dev/null 2>&1 || true
   at_rm "$net"
   # an x402 host's faucet wallet is not the chain: it moves aside and comes back (apply)
-  if [ -e "$D/$net/applied.json" ] && x4_of "$D/$net/applied.json"; then need_x402; x402_keep_wallet "$net"; fi
+  if [ -e "$D/$net/applied.json" ] && x4_of "$D/$net/applied.json" && ! nr_of "$D/$net/applied.json"; then need_x402; x402_keep_wallet "$net"; fi
   if [ -e "$D/$net/applied.json" ] && at_of "$D/$net/applied.json"; then need_half attest; attest_keep "$net" "$D/$net/applied.json"; fi
   # the chain, and what was built from it (the explorer's index, lightwalletd's block cache); the
   # certificates, the secrets and an x402 host's wallet stay
-  rm -rf "${D:?}/${net:?}/node" "$D/$net/applied.json" "$D/$net/explorer/pg" "$D/$net/explorer/pools/samples.jsonl" "$D/$net/lightwallet/cache"
+  rm -rf "${D:?}/${net:?}/node" "$D/$net/applied.json" "$D/$net/explorer/pg" "$D/$net/explorer/pools/samples.jsonl" "$D/$net/lightwallet/cache" "$D/$net/yugen/bundler" "$D/$net/yugen/host"
   apply "$net" "$2"
 }
 
@@ -558,7 +750,7 @@ node_oom_kills() { # started-at (Docker's StartedAt, UTC)
 }
 
 status() { # [net]
-  local nets net st img info peers pool ex lw x4 at job
+  local nets net st img info peers pool ex lw x4 at yg job
   nets=${1:-$(applied_nets || true)}   # (applied_nets fails when there is none)
   # before a host's first applied.json (a detached first deploy still going, or interrupted by a
   # reboot): one line with the job, so its phase and state show from the start
@@ -571,6 +763,8 @@ status() { # [net]
     valid_name "$net"
     st=$(dinspect '{{.State.Status}}' "ycashd-$net" absent)
     img=$(dinspect '{{.Config.Image}}' "ycashd-$net" -)
+    # with node_remote, ycashd-NET is the relay: the chain fields below are the remote node's
+    if nr_of "$D/$net/applied.json"; then img="relay to $(nr_host "$D/$net/applied.json") ($img)"; fi
     info=$(cli "$net" getblockchaininfo 2>/dev/null | jq -c '{chain, blocks, headers, progress: .verificationprogress}' || echo '{}')
     peers=$(cli "$net" getpeerinfo 2>/dev/null | jq -c '{peers: length, inbound: (map(select(.inbound)) | length)}' || echo '{}')
     pool=$(pool_status "$net")
@@ -586,15 +780,17 @@ status() { # [net]
     if lw_of "$D/$net/applied.json"; then lw=$( (need_lightwallet && lightwallet_status "$net") 2>/dev/null || echo '{"error": "seedctl-lightwallet is not on this host"}'); fi
     x4=null
     if x4_of "$D/$net/applied.json"; then x4=$( (need_x402 && x402_status "$net") 2>/dev/null || echo '{"error": "seedctl-x402 is not on this host"}'); fi
+    yg=null
+    if yg_of "$D/$net/applied.json"; then yg=$( (need_half yugen && yugen_status "$net") 2>/dev/null || echo '{}'); fi
     at=null
     if at_of "$D/$net/applied.json"; then at=$( (need_half attest && attest_status "$net") 2>/dev/null || echo '{}'); fi
     job=$(job_json)
     jq -cn --arg host "$SEED_NAME" --arg ip "$EXTERNAL_IP" --arg net "$net" --arg st "$st" --arg img "$img" \
-      --argjson info "$info" --argjson peers "$peers" --argjson pool "$pool" --argjson ex "$ex" --argjson lw "$lw" --argjson x4 "$x4" --argjson at "$at" --argjson job "$job" \
+      --argjson info "$info" --argjson peers "$peers" --argjson pool "$pool" --argjson ex "$ex" --argjson lw "$lw" --argjson x4 "$x4" --argjson at "$at" --argjson yg "$yg" --argjson job "$job" \
       '{host: $host, ip: $ip, network: $net, container: $st, image: $img} + $info + $peers
        + (if $pool == null then {} else {pool: $pool} end) + (if $ex == null then {} else {explorer: $ex} end)
        + (if $lw == null then {} else {lightwallet: $lw} end) + (if $x4 == null then {} else {x402: $x4} end)
-       + (if $at == null then {} else {attestors: $at} end) + (if $job == null then {} else {job: $job} end)'
+       + (if $at == null then {} else {attestors: $at} end) + (if $yg == null then {} else {yugen: $yg} end) + (if $job == null then {} else {job: $job} end)'
   done
 }
 
@@ -628,7 +824,7 @@ prefix_check() {
 # The module's host files only (main.tf local.host_files): an allow-list of names, so a payload can
 # never write seed.env, setup.sh, seedctl or anything outside /opt/ycash-seed. Checked whole before
 # anything is written; one file or several per call (the workflow may split them across commands).
-HOST_FILES='["prefix-restore.sh", "frame.py", "seedctl-explorer", "inzyght-build.json", "seedctl-lightwallet", "seedctl-x402", "seedctl-quote", "seedctl-attest"]'
+HOST_FILES='["prefix-restore.sh", "frame.py", "seedctl-explorer", "inzyght-build.json", "seedctl-lightwallet", "seedctl-x402", "seedctl-quote", "seedctl-attest", "seedctl-yugen"]'
 install_files() { # json: { name: { mode, content } }
   local k m
   jq -e --argjson ok "$HOST_FILES" 'type == "object" and length > 0
