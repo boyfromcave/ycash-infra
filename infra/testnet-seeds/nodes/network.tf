@@ -35,6 +35,7 @@ resource "aws_subnet" "public" {
 }
 
 resource "aws_route_table" "public" {
+  #checkov:skip=CKV2_AWS_44:the 0.0.0.0/0 route goes to the internet gateway (public seeds); peering routes are only the peers' own CIDRs (var.peer_routes)
   vpc_id = aws_vpc.seeds.id
   route {
     cidr_block = "0.0.0.0/0"
