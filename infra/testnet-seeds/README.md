@@ -1049,7 +1049,10 @@ network's `yugen` does three things on its host (files/seedctl-yugen):
   bundler's uid reads), its JSON-RPC on 127.0.0.1:`port`, with basic auth (`var.yugen_bundler_auth`,
   from a secret: the provers get the same value from theirs). System A is verified in process,
   System B by `b2verify` against the same plan (`b2workers` at once, 0 = as memory allows; about 5 GB
-  each, 10 GB for a root). `activation_height` is the release's Yugen height (0 is refused, so a
+  each, 10 GB for a root). `min_deliver_transfers` (default 1) holds a bundle back until it carries
+  that many transfers, and `predict_a_ms` / `predict_b_internal_ms` / `predict_b_top_ms` size the
+  task leases for the provers in use (0: the bundler's defaults, a fast card's; with slower provers
+  every lease expires before its proof arrives and no bundle is finished). `activation_height` is the release's Yugen height (0 is refused, so a
   placeholder never plans); `--network 1` (testnet). The node keeps no wallet, unless it is a shared
   node (`rpc_serve`, "Shared nodes"), whose wallet an x402 host on it uses.
 - **`host`: yugen-hostd**, the Yugen mailbox / PIR host of lightwalletd-dd (`yugen/docs/yugen-host.md`

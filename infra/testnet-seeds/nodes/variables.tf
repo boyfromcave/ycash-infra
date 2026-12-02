@@ -213,7 +213,12 @@ variable "networks" {
     (var.yugen_bundler_auth). `activation_height` is the network's Yugen height (the release's; 0 is
     the placeholder, which no plan accepts); `max_bundle`, `sub_leaves`, `per_block` are its bundle
     shape, `b2workers` its System B verifiers at once (each about 5-10 GB of memory; 0 = as memory
-    allows), `b2timeout_s` a verification's deadline. `host` runs yugen-hostd (the Yugen mailbox /
+    allows), `b2timeout_s` a verification's deadline. `min_deliver_transfers` (default 1, at most
+    `max_bundle`) is the fewest transfers a bundle is handed to the node with: above 1, a sub-bundle
+    proven before its siblings is held for the merge. `predict_a_ms`, `predict_b_internal_ms` and
+    `predict_b_top_ms` are the provers' expected proof times, which size the task leases (0 = the
+    bundler's defaults, a fast card's: a slower prover's leases then expire before its proof arrives
+    and no bundle is finished). `host` runs yugen-hostd (the Yugen mailbox /
     PIR host of lightwalletd-dd, `image`, by digest: yugen-hostd-image.yml) as host `id` (a pair in
     one root: `per_seed`, each seed key's own `hostname` and `id`), on the
     node's RPC, its JSON-RPC on 127.0.0.1:`port`, published by the TLS proxy at `hostname`; the
@@ -371,6 +376,11 @@ variable "networks" {
         b2workers         = optional(number, 0)
         b2timeout_s       = optional(number, 600)
         mem_limit_mb      = optional(number, 24576)
+        # Delivery and lease sizing (0 = yugen-bundlerd's own default, the flag is left out).
+        min_deliver_transfers = optional(number, 1)
+        predict_a_ms          = optional(number, 0)
+        predict_b_internal_ms = optional(number, 0)
+        predict_b_top_ms      = optional(number, 0)
       }))
       host = optional(object({
         image = string
@@ -588,9 +598,11 @@ variable "networks" {
       alltrue([for v in [n.yugen.bundler.max_bundle, n.yugen.bundler.sub_leaves, n.yugen.bundler.per_block] : v >= 1 && v <= 64 && floor(v) == v]) &&
       n.yugen.bundler.b2workers >= 0 && n.yugen.bundler.b2workers <= 64 && floor(n.yugen.bundler.b2workers) == n.yugen.bundler.b2workers &&
       n.yugen.bundler.b2timeout_s >= 30 && n.yugen.bundler.b2timeout_s <= 3600 && floor(n.yugen.bundler.b2timeout_s) == n.yugen.bundler.b2timeout_s &&
-      n.yugen.bundler.mem_limit_mb >= 2048 && n.yugen.bundler.mem_limit_mb <= 524288 && floor(n.yugen.bundler.mem_limit_mb) == n.yugen.bundler.mem_limit_mb
+      n.yugen.bundler.mem_limit_mb >= 2048 && n.yugen.bundler.mem_limit_mb <= 524288 && floor(n.yugen.bundler.mem_limit_mb) == n.yugen.bundler.mem_limit_mb &&
+      n.yugen.bundler.min_deliver_transfers >= 1 && n.yugen.bundler.min_deliver_transfers <= n.yugen.bundler.max_bundle && floor(n.yugen.bundler.min_deliver_transfers) == n.yugen.bundler.min_deliver_transfers &&
+      alltrue([for v in [n.yugen.bundler.predict_a_ms, n.yugen.bundler.predict_b_internal_ms, n.yugen.bundler.predict_b_top_ms] : v >= 0 && v <= 3600000 && floor(v) == v])
     )])
-    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle, sub_leaves, per_block 1-64; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; whole numbers."
+    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle, sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; whole numbers."
   }
   validation {
     condition = alltrue([for k, n in var.networks : try(n.yugen.host, null) == null ? true : (

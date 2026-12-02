@@ -21,6 +21,16 @@ UID_YHOST=2011               # images/yugen-hostd/Dockerfile: useradd --uid 2011
 UID_YPROXY=2012              # Caddy runs as this uid, not root
 
 yg_bundler_of() { [ "$(cfg "$1" '.yugen.bundler != null' 2>/dev/null)" = true ]; }   # config file
+# The bundler's optional flags, as further entries of its command list: each is left out at its
+# default (min_deliver_transfers 1, predict_*_ms 0 = yugen-bundlerd's own), so a config written
+# before these options renders the command it always did.
+yg_bundler_opts() {
+  cfg "$1" '[(.yugen.bundler.min_deliver_transfers // 1 | select(. > 1) | "--min-deliver-transfers", tostring),
+             (.yugen.bundler.predict_a_ms // 0 | select(. > 0) | "--predict-a-ms", tostring),
+             (.yugen.bundler.predict_b_internal_ms // 0 | select(. > 0) | "--predict-b-internal-ms", tostring),
+             (.yugen.bundler.predict_b_top_ms // 0 | select(. > 0) | "--predict-b-top-ms", tostring)]
+            | map(", \"" + . + "\"") | join("")'
+}
 yg_host_of() { [ "$(cfg "$1" '.yugen.host != null' 2>/dev/null)" = true ]; }         # config file
 # this host's own hostname or id: per_seed[SEED_NAME] for a pair in one root, else the host's own fields
 yg_h() { jq -r --arg s "$SEED_NAME" --arg k "$2" '((.yugen.host.per_seed // {})[$s] // {})[$k] // .yugen.host[$k] // ""' "$1"; }   # file field
@@ -50,6 +60,8 @@ yugen_check() { # file name
       and (.yugen.bundler.b2workers | whole(0; 64))
       and (.yugen.bundler.b2timeout_s | whole(30; 3600))
       and (.yugen.bundler.mem_limit_mb | whole(2048; 524288))
+      and ((.yugen.bundler.min_deliver_transfers // 1) | whole(1; 64))
+      and ([.yugen.bundler.predict_a_ms // 0, .yugen.bundler.predict_b_internal_ms // 0, .yugen.bundler.predict_b_top_ms // 0] | all(whole(0; 3600000)))
       and (.yugen.bundler.network == 1)))
     and (.yugen.host == null or (
       (((.yugen.host.per_seed // {})[$seed] // {}).hostname // .yugen.host.hostname | dns)
@@ -208,7 +220,7 @@ render_yugen() { # net file loadblock-flags
     security_opt: ["no-new-privileges:true"]
     mem_limit: $(cfg "$f" .yugen.bundler.mem_limit_mb)m
     volumes: ["$Y/bundler.conf:/etc/yugen/bundler.conf:ro", "$Y/bundler:/var/lib/yugen-bundler", "$(yg_plan_dir "$f"):/opt/yugen/bplan:ro"]
-    command: ["--node", "127.0.0.1:$rpc", "--listen", "127.0.0.1:$(cfg "$f" .yugen.bundler.port)", "--b2verify", "/usr/local/bin/b2verify", "--b2plan", "/opt/yugen/bplan", "--b2timeout-s", "$(cfg "$f" .yugen.bundler.b2timeout_s)", "--b2workers", "$(cfg "$f" .yugen.bundler.b2workers)", "--max-bundle", "$(cfg "$f" .yugen.bundler.max_bundle)", "--sub-leaves", "$(cfg "$f" .yugen.bundler.sub_leaves)", "--per-block", "$(cfg "$f" .yugen.bundler.per_block)", "--network", "1", "--activation-height", "$(cfg "$f" .yugen.bundler.activation_height)", "--work", "/var/lib/yugen-bundler"]
+    command: ["--node", "127.0.0.1:$rpc", "--listen", "127.0.0.1:$(cfg "$f" .yugen.bundler.port)", "--b2verify", "/usr/local/bin/b2verify", "--b2plan", "/opt/yugen/bplan", "--b2timeout-s", "$(cfg "$f" .yugen.bundler.b2timeout_s)", "--b2workers", "$(cfg "$f" .yugen.bundler.b2workers)", "--max-bundle", "$(cfg "$f" .yugen.bundler.max_bundle)", "--sub-leaves", "$(cfg "$f" .yugen.bundler.sub_leaves)", "--per-block", "$(cfg "$f" .yugen.bundler.per_block)", "--network", "1", "--activation-height", "$(cfg "$f" .yugen.bundler.activation_height)", "--work", "/var/lib/yugen-bundler"$(yg_bundler_opts "$f")]
     stop_grace_period: 60s
     logging: { driver: json-file, options: { max-size: 50m, max-file: "4" } }
 YAML
