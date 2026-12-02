@@ -50,15 +50,20 @@ ZAT = 100_000_000
 # The disjoint pools: sprout, sapling, orchard, other (any further valuePools entry, such as
 # koganyd's lockbox), and the five parts of transparent: transparent_ecc, pq_slh_dsa + pq_falcon
 # (= transparent_pq), pq_channel, vault, vault_intent. vault_yed is the part of vault + vault_intent
-# under the YED module's tag.
+# under the YED module's tag. yugen is the Yugen shielded pool (valuePools id "yugen", ycashd
+# 6.23.0-beta5 on, present from its activation): it is last so that a sample stored before it was
+# added reads back with yugen = None, and such a sample at or above Yugen's activation is fetched
+# again (Sampler.missing).
 FIELDS = ("supply", "transparent", "sprout", "sapling", "orchard", "other",
           "transparent_ecc", "transparent_pq", "pq_channel", "vault", "vault_intent",
-          "pq_slh_dsa", "pq_falcon", "vault_yed")
-SPLIT = FIELDS[6:]                      # from transparentPools: None where the index is not monitored
+          "pq_slh_dsa", "pq_falcon", "vault_yed", "yugen")
+SPLIT = FIELDS[6:-1]                    # from transparentPools: None where the index is not monitored
 TRANSPARENT_PARTS = ("transparent_ecc", "transparent_pq", "pq_channel", "vault", "vault_intent")
 PQ_PARTS = ("pq_slh_dsa", "pq_falcon")
 PQ_SCHEMES = {1: "pq_slh_dsa", 2: "pq_falcon"}
-YCASH_BRANCH, VAULT_BRANCH = "374d694f", "6d5b7a31"
+YCASH_BRANCH, VAULT_BRANCH, YUGEN_BRANCH = "374d694f", "6d5b7a31", "59474e30"
+POOLS = ("transparent", "sprout", "sapling", "orchard", "yugen")     # the disjoint valuePools entries read by id
+SUPPLY_PARTS = POOLS + ("other",)
 Row = collections.namedtuple("Row", ("height", "hash", "time", "monitored") + FIELDS)
 
 
@@ -104,6 +109,9 @@ class Config:
         self.ondemand_minute = env_int("ONDEMAND_PER_MINUTE", 600, 0, 100_000)
         self.api_per_minute = env_int("API_PER_MINUTE", 120, 1, 1_000_000)
         self.trusted_proxy = e("TRUSTED_PROXY", "")
+        # Yugen's pool cap, drawn as a line on the Yugen chart: 1,000,000 YEC at activation
+        # (6.23.0-beta5 POOL_CAP_ACTIVATION, yugen_getinfo.pool_cap_zat); 0 hides the line.
+        self.yugen_cap = env_int("YUGEN_POOL_CAP_ZAT", 1_000_000 * ZAT, 0, 21_000_000 * ZAT)
         if self.fine_from != "auto" and not self.fine_from.isdigit():
             sys.exit("pools: FINE_FROM must be auto or a height")
         if not re.fullmatch(r"(/[A-Za-z0-9._~-]+)*/?", self.block_url) and not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~-]+)*/?", self.block_url):
@@ -152,7 +160,7 @@ def parse_block(b):
 
     for entry in b.get("valuePools") or []:
         name = entry.get("id") if isinstance(entry, dict) else None
-        if name in ("transparent", "sprout", "sapling", "orchard"):
+        if name in POOLS:
             put(name, entry)
         elif name is not None:
             put("other", entry, add=True)
@@ -172,10 +180,10 @@ def parse_block(b):
                 put("vault_yed", entry)
     put("supply", b.get("chainSupply") or {})
     if v["supply"] is None:                     # a node without chainSupply: the pools' sum
-        parts = [v[k] for k in ("transparent", "sprout", "sapling", "orchard", "other") if v[k] is not None]
+        parts = [v[k] for k in SUPPLY_PARTS if v[k] is not None]
         if v["transparent"] is not None:
             v["supply"] = sum(parts)
-    for k in ("orchard", "other"):              # absent on a node line that has no such pool: zero
+    for k in ("orchard", "other", "yugen"):     # absent on a node line that has no such pool (or below its activation): zero
         if v[k] is None:
             v[k] = 0
     row = Row(int(b["height"]), str(b["hash"]), int(b["time"]), monitored, *[v[k] for k in FIELDS])
@@ -192,7 +200,7 @@ def checks(row):
         return {"holds": sum(vals) == want, "sumZat": sum(vals), "expectedZat": want, "parts": list(parts), "total": total}
     return {"transparent": one(TRANSPARENT_PARTS, "transparent"),
             "postQuantum": one(PQ_PARTS, "transparent_pq"),
-            "supply": one(("transparent", "sprout", "sapling", "orchard", "other"), "supply")}
+            "supply": one(SUPPLY_PARTS, "supply")}
 
 
 class RpcError(Exception):
@@ -273,7 +281,8 @@ class Store:
                             if len(a) == 2 and a[1] is None:
                                 self.rows.pop(int(a[0]), None)
                             else:
-                                r = Row(int(a[0]), str(a[1]), int(a[2]), bool(a[3]), *a[4:])
+                                rest = (a[4:] + [None] * len(FIELDS))[:len(FIELDS)]   # an older, shorter row: None
+                                r = Row(int(a[0]), str(a[1]), int(a[2]), bool(a[3]), *rest)
                                 self.rows[r.height] = r
                         except (ValueError, TypeError, IndexError):
                             continue                    # a torn last line after a crash
@@ -362,7 +371,7 @@ class Sampler:
         c = self.cfg
         if c.fine_from != "auto":
             return int(c.fine_from)
-        for h in sorted(x for x in (self.upgrades.get("ycash"), self.upgrades.get("vault")) if isinstance(x, int)):
+        for h in sorted(x for x in (self.upgrades.get("ycash"), self.upgrades.get("vault"), self.upgrades.get("yugen")) if isinstance(x, int)):
             if 0 <= tip_h - h <= c.fine_max_span:
                 return h - h % c.coarse_step
         h = max(0, tip_h - min(c.fine_max_span, 20_000))
@@ -384,8 +393,10 @@ class Sampler:
 
     def missing(self, tip_h, limit=None):
         out, seen = [], set()
+        yh = self.upgrades.get("yugen")
         for h in self.wanted(tip_h):
-            if h not in seen and self.store.get(h) is None:
+            r = self.store.get(h)
+            if h not in seen and (r is None or (r.yugen is None and isinstance(yh, int) and h >= yh)):
                 seen.add(h)
                 out.append(h)
                 if limit and len(out) >= limit:
@@ -464,7 +475,7 @@ class Sampler:
         info = self.rpc("getblockchaininfo")
         tip_h, tip_hash = int(info["blocks"]), str(info["bestblockhash"])
         up = info.get("upgrades") if isinstance(info.get("upgrades"), dict) else {}
-        self.upgrades = {name: up[b]["activationheight"] for name, b in (("ycash", YCASH_BRANCH), ("vault", VAULT_BRANCH))
+        self.upgrades = {name: up[b]["activationheight"] for name, b in (("ycash", YCASH_BRANCH), ("vault", VAULT_BRANCH), ("yugen", YUGEN_BRANCH))
                          if isinstance(up.get(b), dict) and isinstance(up[b].get("activationheight"), int)}
         self.chain = str(info.get("chain", ""))[:16]
         if self.tip is None or self.tip.hash != tip_hash:
@@ -548,6 +559,10 @@ class Api:
         if r is None:
             with self.extra_lock:
                 r = self.extra.get(h)
+        if r is not None and r.yugen is None:     # a sample stored before yugen was read: zero below Yugen's activation
+            yh = self.sampler.upgrades.get("yugen")
+            if not isinstance(yh, int) or h < yh:
+                r = r._replace(yugen=0)
         return r
 
     def current(self):
@@ -557,11 +572,11 @@ class Api:
         now = time.time()
         if tip is None:
             return {"ready": False, "network": self.cfg.network_name, "error": "the node has not answered yet", "served": int(now)}
-        leaves = ("sapling", "sprout", "transparent_ecc", "pq_falcon", "pq_slh_dsa", "pq_channel", "vault", "vault_intent", "orchard", "other")
+        leaves = ("sapling", "sprout", "transparent_ecc", "pq_falcon", "pq_slh_dsa", "pq_channel", "vault", "vault_intent", "orchard", "yugen", "other")
         labels = {"sapling": "Sapling", "sprout": "Sprout", "transparent_ecc": "Transparent (ECC)",
                   "pq_falcon": "Post-quantum Falcon (FN-DSA-512)", "pq_slh_dsa": "Post-quantum SLH-DSA (SLH-DSA-SHA2-128s)",
                   "pq_channel": "Post-quantum channels", "vault": "Vault (locked in vaults)",
-                  "vault_intent": "Vault intents (released, waiting out their delay)", "orchard": "Orchard", "other": "Other pools",
+                  "vault_intent": "Vault intents (released, waiting out their delay)", "orchard": "Orchard", "yugen": "Yugen", "other": "Other pools",
                   "transparent": "Transparent, all kinds", "transparent_pq": "Post-quantum, both schemes",
                   "vault_yed": "In vaults of the Yellowback (YED) module", "supply": "Total supply"}
 
@@ -580,6 +595,7 @@ class Api:
             "aggregates": [entry(k) for k in ("transparent", "transparent_pq", "vault_yed", "supply")],
             "checks": checks(tip),
             "upgrades": dict(s.upgrades),
+            "yugenCapZat": self.cfg.yugen_cap or None,
             "links": {"block": self.cfg.block_url},
             "history": {"complete": s.backfill_done_at is not None, "samples": len(self.store), "missing": miss,
                         "fineFrom": s.fine_from, "fineStep": self.cfg.fine_step, "coarseStep": self.cfg.coarse_step,

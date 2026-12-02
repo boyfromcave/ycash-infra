@@ -60,7 +60,7 @@ that block (not monitored).
 
 | Route | Answer |
 |---|---|
-| `current` | The tip: `height`, `hash`, `time`, `updated` (when the node last answered), `ageSeconds`, `monitored`; `pools` (the disjoint pools: `sapling`, `sprout`, `transparent_ecc`, `pq_falcon`, `pq_slh_dsa`, `pq_channel`, `vault`, `vault_intent`, `orchard`, `other`), each `{id, label, zat, yec, sharePercent, monitored}`; `aggregates` (`transparent`, `transparent_pq`, `vault_yed`, `supply`); `checks`; `upgrades` (the Ycash and Vault activation heights); `links.block`; `history` (the sampler's tiers and what is still to fetch) |
+| `current` | The tip: `height`, `hash`, `time`, `updated` (when the node last answered), `ageSeconds`, `monitored`; `pools` (the disjoint pools: `sapling`, `sprout`, `transparent_ecc`, `pq_falcon`, `pq_slh_dsa`, `pq_channel`, `vault`, `vault_intent`, `orchard`, `yugen`, `other`), each `{id, label, zat, yec, sharePercent, monitored}`; `aggregates` (`transparent`, `transparent_pq`, `vault_yed`, `supply`); `checks`; `upgrades` (the Ycash, Vault and Yugen activation heights); `yugenCapZat` (Yugen's pool cap, the chart's cap line, or null); `links.block`; `history` (the sampler's tiers and what is still to fetch) |
 | `series?from=&to=&max=` | Totals over height: `heights`, `times`, `monitored`, and `pools.<id>` (one array per pool and aggregate), at most `max` points (default 300, at most `MAX_POINTS` 600) on a grid of `step` blocks (1, 2, 5, 10, 20, 50, ...), always including `from` and `to`. `to` defaults to the tip. Instead of `from`: `last=<blocks>`, or `seconds=<s>` (from the first sampled block not older than that before the tip's time). `complete` is false when some grid points could not be given |
 | `deltas?count=` | What each of the last `count` blocks (default 100, at most 500) added to or took from each pool: `heights`, `times`, `deltas.<id>` |
 | `status` | The sampler: stored samples, blocks still to fetch, RPC calls made, how long the first history took, `deltaMismatches`, `reorgDrops`, the last error |
@@ -145,6 +145,7 @@ are served at once.
 | `EXPLORER_BLOCK_URL` | `/block/` | a block's page: the height is appended (Inzyght's `/block/<height or hash>`) |
 | `NETWORK_NAME` | empty | shown in the heading, e.g. `Ycash fast testnet` |
 | `TRUSTED_PROXY` | empty | the one peer address whose `X-Forwarded-For` names the client |
+| `YUGEN_POOL_CAP_ZAT` | `100000000000000` | Yugen's pool cap (1,000,000 YEC), drawn on the Yugen chart; `0` hides it |
 | `POLL_SECONDS` | `5` | how often the tip is polled |
 | `RPC_INTERVAL_MS` | `50` | the pause between the sampler's calls |
 | `RECENT_BLOCKS`, `FINE_STEP`, `FINE_FROM`, `FINE_MAX_SPAN`, `COARSE_STEP` | `2000`, `10`, `auto`, `200000`, `1000` | the tiers above |
