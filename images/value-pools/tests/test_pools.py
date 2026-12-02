@@ -29,8 +29,8 @@ class Chain:
     from k up by another branch. `line` picks the answer's shape: ycash6, kogany or legacy (a node
     without transparentPools)."""
 
-    def __init__(self, tip, line="ycash6", vault=None, ycash=None):
-        self.tip, self.line, self.vault, self.ycash = tip, line, vault, ycash
+    def __init__(self, tip, line="ycash6", vault=None, ycash=None, yugen=None):
+        self.tip, self.line, self.vault, self.ycash, self.yugen = tip, line, vault, ycash, yugen
         self.branch = {}            # height -> branch number (0 when absent)
         self.log = []
         self.unmonitored_below = 0
@@ -51,7 +51,8 @@ class Chain:
              "vault_intent": 5 if h % 7 == 0 else 0, "transparent_ecc": 1_000 * pools.ZAT + 625_000_000 * h}
         t["transparent_pq"] = t["pq_slh_dsa"] + t["pq_falcon"]
         t["transparent"] = sum(t[k] for k in pools.TRANSPARENT_PARTS)
-        t["supply"] = t["transparent"] + t["sprout"] + t["sapling"]
+        t["yugen"] = 13 * pools.ZAT * (h - self.yugen + 1) if self.yugen is not None and h >= self.yugen else 0
+        t["supply"] = t["transparent"] + t["sprout"] + t["sapling"] + t["yugen"]
         return t
 
     def entry(self, name, h, delta, **more):
@@ -64,6 +65,8 @@ class Chain:
 
     def pools_of(self, h, delta):
         vp = [self.entry(k, h, delta, id=k) for k in ("transparent", "sprout", "sapling", "orchard")]
+        if self.yugen is not None and h >= self.yugen:     # 6.23.0-beta5: after orchard, from the activation on
+            vp.append(self.entry("yugen", h, delta, id="yugen"))
         if self.line == "kogany":       # two more entries, never monitored there
             vp += [{"id": k, "monitored": False, "chainValue": 0.0, "chainValueZat": 0} for k in ("lockbox", "ironwood")]
         out = {"valuePools": vp, "chainSupply": self.entry("supply", h, delta)}
@@ -88,6 +91,8 @@ class Chain:
                 up[pools.YCASH_BRANCH] = {"name": "Ycash", "activationheight": self.ycash}
             if self.vault is not None:
                 up[pools.VAULT_BRANCH] = {"name": "Vault", "activationheight": self.vault}
+            if self.yugen is not None:
+                up[pools.YUGEN_BRANCH] = {"name": "Yugen", "activationheight": self.yugen}
             return dict(self.pools_of(self.tip, False), chain="test", blocks=self.tip, bestblockhash=self.hash(self.tip), upgrades=up)
         if method == "getblockhash":
             if not 0 <= params[0] <= self.tip:
@@ -194,6 +199,17 @@ class Parsing(unittest.TestCase):
         row, _ = pools.parse_block(b)
         t = Chain(50).totals(9)
         self.assertEqual((row.transparent, row.supply, row.orchard), (t["transparent"], t["supply"], 0))
+
+
+    def test_yugen_is_its_own_pool_and_part_of_the_supply(self):
+        ch = Chain(50, yugen=20)
+        below, _ = pools.parse_block(ch("getblock", "19", 1))
+        row, d = pools.parse_block(ch("getblock", "21", 1))
+        self.assertEqual((below.yugen, row.yugen, row.other, d["yugen"]), (0, 26 * pools.ZAT, 0, 13 * pools.ZAT))
+        self.assertTrue(pools.checks(row)["supply"]["holds"])
+        b = ch("getblock", "21", 1)
+        b["valuePools"].insert(0, b["valuePools"].pop())       # Yugen first: read by id, not by position
+        self.assertEqual(pools.parse_block(b)[0], row)
 
 
 class Storing(unittest.TestCase):
@@ -362,6 +378,37 @@ class Sampling(unittest.TestCase):
         sm.rpc = ch
         sm.round()
         self.assertEqual(api.current()["height"], 300)
+
+
+class Yugen(unittest.TestCase):
+    def test_samples_stored_before_yugen_are_fetched_again_from_its_activation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "samples.jsonl")
+            ch = Chain(400, vault=100, yugen=250)
+            cfg, store, sm, api = service(ch, p)
+            for _ in range(5):
+                sm.round()
+            with open(p, encoding="utf-8") as f:                    # rewrite the file as the old image kept it
+                old = [json.loads(line) for line in f]
+            with open(p, "w", encoding="utf-8") as f:
+                for a in old:
+                    f.write(json.dumps(a[:-1]) + "\n")
+            cfg, store, sm, api = service(ch, p)
+            self.assertTrue(all(store.get(h).yugen is None for h in store.between(0, 400)))
+            sm.upgrades = {"vault": 100, "yugen": 250}              # what round() reads from getblockchaininfo first
+            sm.fine_from = sm.fine_start(400)
+            again = sm.missing(400)
+            self.assertTrue(again and min(again) >= 250)
+            self.assertEqual(sorted(again), [h for h in store.between(250, 400)])
+            self.assertEqual(api.row(100).yugen, 0)                 # below the activation: zero, not fetched
+            for _ in range(5):
+                sm.round()
+            self.assertEqual(sm.missing(400), [])
+            self.assertEqual(store.get(400).yugen, ch.totals(400)["yugen"])
+            c = api.current()
+            self.assertEqual((c["upgrades"]["yugen"], c["yugenCapZat"]), (250, 1_000_000 * pools.ZAT))
+            self.assertIn("yugen", [e["id"] for e in c["pools"]])
+            self.assertTrue(c["checks"]["supply"]["holds"])
 
 
 class Answers(unittest.TestCase):

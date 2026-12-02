@@ -13,21 +13,21 @@
 :root {
   color-scheme: light;
   --surface: #fcfcfb; --raised: #f3f2ee; --text: #0b0b0b; --text-2: #52514e; --rule: #e2e1db; --focus: #2a78d6;
-  --ecc: #2a78d6; --sprout: #eb6834; --sapling: #1baf7a; --falcon: #6250d6; --slh: #e34948; --vault: #008300;
+  --ecc: #2a78d6; --sprout: #eb6834; --sapling: #1baf7a; --falcon: #6250d6; --slh: #e34948; --vault: #008300; --yugen: #b8860b;
   --link: #1c5cab; --warn: #8a4b00;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --surface: #1a1a19; --raised: #242422; --text: #f0efec; --text-2: #c3c2b7; --rule: #383834; --focus: #6da7ec;
-    --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c;
+    --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c; --yugen: #d9a31c;
     --link: #86b6ef; --warn: #f0b860;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
   --surface: #1a1a19; --raised: #242422; --text: #f0efec; --text-2: #c3c2b7; --rule: #383834; --focus: #6da7ec;
-  --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c;
+  --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c; --yugen: #d9a31c;
   --link: #86b6ef; --warn: #f0b860;
 }
 * { box-sizing: border-box; }
@@ -59,7 +59,7 @@ td small.share { display: none; }
 tr.total td { font-weight: 600; border-bottom: 0; }
 .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px; }
 .k-ecc { background: var(--ecc); } .k-sprout { background: var(--sprout); } .k-sapling { background: var(--sapling); }
-.k-falcon { background: var(--falcon); } .k-slh { background: var(--slh); } .k-vault { background: var(--vault); }
+.k-falcon { background: var(--falcon); } .k-slh { background: var(--slh); } .k-vault { background: var(--vault); } .k-yugen { background: var(--yugen); }
 .k-none { background: transparent; }
 .sums { margin: 6px 0 18px; font-size: 13px; color: var(--text-2); }
 .ranges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
@@ -78,9 +78,10 @@ svg text { font: 11px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; 
 .cursor { stroke: var(--text-2); stroke-width: 1; }
 .ring { stroke: var(--surface); stroke-width: 2; }
 .s-ecc { stroke: var(--ecc); } .s-sprout { stroke: var(--sprout); } .s-sapling { stroke: var(--sapling); }
-.s-falcon { stroke: var(--falcon); } .s-slh { stroke: var(--slh); } .s-vault { stroke: var(--vault); }
+.s-falcon { stroke: var(--falcon); } .s-slh { stroke: var(--slh); } .s-vault { stroke: var(--vault); } .s-yugen { stroke: var(--yugen); }
 .f-ecc { fill: var(--ecc); } .f-sprout { fill: var(--sprout); } .f-sapling { fill: var(--sapling); }
-.f-falcon { fill: var(--falcon); } .f-slh { fill: var(--slh); } .f-vault { fill: var(--vault); }
+.f-falcon { fill: var(--falcon); } .f-slh { fill: var(--slh); } .f-vault { fill: var(--vault); } .f-yugen { fill: var(--yugen); }
+.capline { stroke: var(--yugen); stroke-width: 1; stroke-dasharray: 4 3; }
 .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .band { fill-opacity: .72; stroke: none; }
 .dim { opacity: .45; }
@@ -139,11 +140,17 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     <svg class="chart short" id="c-vault" tabindex="0" role="group" aria-label="Line chart of YEC locked in vaults by block height. The same figures are in the table below the charts."></svg>
     <ul class="legend" id="l-vault"></ul>
   </figure>
+  <figure id="f-yugen" class="hidden">
+    <figcaption><h2>Yugen</h2>
+      <span>YEC in the Yugen shielded pool, from its activation. Its own scale; the dashed line is the pool's cap.</span></figcaption>
+    <svg class="chart short" id="c-yugen" tabindex="0" role="group" aria-label="Line chart of YEC in the Yugen shielded pool by block height, with the pool cap. The same figures are in the table below the charts."></svg>
+    <ul class="legend" id="l-yugen"></ul>
+  </figure>
 
   <details>
     <summary>The charts' figures as a table</summary>
     <div class="scroll"><table id="data"><caption class="vh">YEC in each pool at evenly spaced blocks of the chosen range</caption>
-      <thead><tr><th scope="col">Block</th><th scope="col">Time (UTC)</th><th scope="col" class="num">Transparent (ECC)</th><th scope="col" class="num">Sprout</th><th scope="col" class="num">Sapling</th><th scope="col" class="num">Falcon</th><th scope="col" class="num">SLH-DSA</th><th scope="col" class="num">Vault</th></tr></thead>
+      <thead><tr><th scope="col">Block</th><th scope="col">Time (UTC)</th><th scope="col" class="num">Transparent (ECC)</th><th scope="col" class="num">Sprout</th><th scope="col" class="num">Sapling</th><th scope="col" class="num">Falcon</th><th scope="col" class="num">SLH-DSA</th><th scope="col" class="num">Vault</th><th scope="col" class="num">Yugen</th></tr></thead>
       <tbody id="datarows"></tbody></table></div>
   </details>
 
@@ -155,7 +162,8 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     <p><strong>Sapling</strong> and <strong>Sprout</strong> are the two shielded pools. <strong>Transparent (ECC)</strong> is YEC at
       ordinary transparent addresses, which are spent with an elliptic-curve signature. <strong>Post-quantum</strong> is YEC at
       addresses spent with a post-quantum signature, by scheme: Falcon (FN-DSA-512) or SLH-DSA (SLH-DSA-SHA2-128s).
-      <strong>Vault</strong> is YEC locked in vaults. The rows add up to the total supply.</p>
+      <strong>Vault</strong> is YEC locked in vaults. <strong>Yugen</strong> is the post-quantum shielded pool, capped at the
+      figure shown on its chart (1,000,000 YEC at its activation). The rows add up to the total supply.</p>
     <p><strong>Monitored</strong> is the node's word for "this figure is available". A node that is still building its index, or
       cannot build it, reports a pool as not monitored; the page then shows a dash, never a guess.</p>
     <p><strong>Not shown:</strong> nothing here is about any address, transaction or person. The figures are sums over the
@@ -180,7 +188,9 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       { id: "pq_falcon", name: "Falcon (FN-DSA-512)", c: "falcon" },
       { id: "pq_slh_dsa", name: "SLH-DSA", c: "slh", dash: "6 4" } ] },
     { svg: "c-vault", legend: "l-vault", series: [
-      { id: "vault", name: "Vault", c: "vault" } ] }
+      { id: "vault", name: "Vault", c: "vault" } ] },
+    { svg: "c-yugen", legend: "l-yugen", cap: true, series: [
+      { id: "yugen", name: "Yugen", c: "yugen" } ] }
   ];
   var ROWS = [
     { id: "sapling", name: "Sapling", c: "sapling" },
@@ -191,6 +201,7 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     { id: "vault", name: "Vault", sub: "locked in vaults", c: "vault" },
     { id: "vault_intent", name: "Vault intents", sub: "released, waiting out their delay", optional: true },
     { id: "pq_channel", name: "Post-quantum channels", optional: true },
+    { id: "yugen", name: "Yugen", sub: "shielded pool", c: "yugen", optional: true },
     { id: "orchard", name: "Orchard", optional: true },
     { id: "other", name: "Other pools", optional: true }
   ];
@@ -280,6 +291,7 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       + (h.complete ? "" : " It is still being read from the node: " + group(h.missing) + " blocks to go, so the charts may have gaps for a few minutes.");
     var vb = document.querySelector('button[data-range="vault"]');
     vb.className = c.upgrades && c.upgrades.vault != null ? "" : "hidden";
+    $("f-yugen").className = c.upgrades && c.upgrades.yugen != null ? "" : "hidden";
   }
 
   // ---- the charts -----------------------------------------------------------------------------
@@ -306,14 +318,15 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     if (!d || !d.heights.length) { svg.appendChild(sv("text", { x: L, y: T + 20 })).textContent = "No samples in this range yet."; return; }
     // points where every series of this chart has a figure
     var idx = [];
-    d.heights.forEach(function (_, i) { if (cfg.series.every(function (s) { return d.pools[s.id][i] != null; })) idx.push(i); });
+    d.heights.forEach(function (_, i) { if (cfg.series.every(function (s) { return d.pools[s.id] && d.pools[s.id][i] != null; })) idx.push(i); });
     if (!idx.length) { svg.appendChild(sv("text", { x: L, y: T + 20 })).textContent = "The node does not report these pools in this range (not monitored)."; return; }
     var h0 = d.heights[0], h1 = d.heights[d.heights.length - 1];
     function X(i) { return h1 === h0 ? L + pw / 2 : L + (d.heights[i] - h0) / (h1 - h0) * pw; }
     var vals = cfg.series.map(function (s) { return idx.map(function (i) { return d.pools[s.id][i] / ZAT; }); });
     var tops = vals.map(function (v) { return v.slice(); });
     if (cfg.stacked) for (var k = 1; k < tops.length; k++) tops[k] = tops[k].map(function (v, j) { return v + tops[k - 1][j]; });
-    var max = 0; tops.forEach(function (t) { t.forEach(function (v) { if (v > max) max = v; }); });
+    var cap = cfg.cap && state.cur && state.cur.yugenCapZat ? state.cur.yugenCapZat / ZAT : null;
+    var max = cap || 0; tops.forEach(function (t) { t.forEach(function (v) { if (v > max) max = v; }); });
     var tk = niceTicks(max, H < 180 ? 2 : 4);
     function Y(v) { return T + ph - v / tk.top * ph; }
     for (var ti = 0; ti * tk.step <= tk.top + tk.step / 2; ti++) {
@@ -329,6 +342,10 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       svg.appendChild(sv("text", { x: px, y: T + ph + 16, "text-anchor": "middle" })).textContent = group(Math.round(hx));
     }
     svg.appendChild(sv("text", { x: L + pw / 2, y: H - 4, "text-anchor": "middle" })).textContent = "Block height";
+    if (cap) {
+      svg.appendChild(sv("line", { class: "capline", x1: L, x2: W - R, y1: Y(cap), y2: Y(cap) }));
+      svg.appendChild(sv("text", { x: W - R, y: Y(cap) - 4, "text-anchor": "end" })).textContent = "Cap " + group(cap) + " YEC";
+    }
     function path(arr) { return arr.map(function (v, j) { return (j ? "L" : "M") + X(idx[j]).toFixed(1) + " " + Y(v).toFixed(1); }).join(""); }
     cfg.series.forEach(function (s, k) {
       if (cfg.stacked) {
@@ -390,7 +407,7 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       if (seen[i]) continue; seen[i] = 1;
       var tr = el("tr"), td = el("td"); td.appendChild(blockLink(d.heights[i])); tr.appendChild(td);
       tr.appendChild(el("td", null, when(d.times[i])));
-      ["transparent_ecc", "sprout", "sapling", "pq_falcon", "pq_slh_dsa", "vault"].forEach(function (id) { tr.appendChild(el("td", "num", yec(d.pools[id][i]))); });
+      ["transparent_ecc", "sprout", "sapling", "pq_falcon", "pq_slh_dsa", "vault", "yugen"].forEach(function (id) { tr.appendChild(el("td", "num", d.pools[id] ? yec(d.pools[id][i]) : "–")); });
       body.appendChild(tr);
     }
   }
