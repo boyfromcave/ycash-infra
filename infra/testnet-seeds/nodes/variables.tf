@@ -389,6 +389,20 @@ variable "networks" {
         predict_a_ms          = optional(number, 0)
         predict_b_internal_ms = optional(number, 0)
         predict_b_top_ms      = optional(number, 0)
+        # The open wallet route (yugen-bundler docs/open-wallet-route.md): submittransfer and
+        # gettransferstatus without a credential at https://<hostname>/wallet, on its own loopback
+        # port; per client a token bucket (rate_per_s, burst; a submission costs submit_cost tokens),
+        # `pending` transfers at once, `inflight` requests in all; at the proxy, new connections to
+        # 443 above conn_rate_limit a minute per address are dropped. null: no open route.
+        wallet = optional(object({
+          port            = optional(number, 18241)
+          rate_per_s      = optional(number, 2)
+          burst           = optional(number, 30)
+          submit_cost     = optional(number, 10)
+          pending         = optional(number, 4)
+          inflight        = optional(number, 16)
+          conn_rate_limit = optional(number, 120)
+        }))
       }))
       host = optional(object({
         image = string
@@ -619,9 +633,16 @@ variable "networks" {
       n.yugen.bundler.b2timeout_s >= 30 && n.yugen.bundler.b2timeout_s <= 3600 && floor(n.yugen.bundler.b2timeout_s) == n.yugen.bundler.b2timeout_s &&
       n.yugen.bundler.mem_limit_mb >= 2048 && n.yugen.bundler.mem_limit_mb <= 524288 && floor(n.yugen.bundler.mem_limit_mb) == n.yugen.bundler.mem_limit_mb &&
       n.yugen.bundler.min_deliver_transfers >= 1 && n.yugen.bundler.min_deliver_transfers <= n.yugen.bundler.max_bundle && floor(n.yugen.bundler.min_deliver_transfers) == n.yugen.bundler.min_deliver_transfers &&
-      alltrue([for v in [n.yugen.bundler.predict_a_ms, n.yugen.bundler.predict_b_internal_ms, n.yugen.bundler.predict_b_top_ms] : v >= 0 && v <= 3600000 && floor(v) == v])
+      alltrue([for v in [n.yugen.bundler.predict_a_ms, n.yugen.bundler.predict_b_internal_ms, n.yugen.bundler.predict_b_top_ms] : v >= 0 && v <= 3600000 && floor(v) == v]) &&
+      (n.yugen.bundler.wallet == null ? true : (
+        n.yugen.bundler.wallet.port >= 1024 && n.yugen.bundler.wallet.port <= 65535 && floor(n.yugen.bundler.wallet.port) == n.yugen.bundler.wallet.port && n.yugen.bundler.wallet.port != n.yugen.bundler.port &&
+        n.yugen.bundler.wallet.rate_per_s > 0 && n.yugen.bundler.wallet.rate_per_s <= 100 &&
+        alltrue([for v in [n.yugen.bundler.wallet.burst, n.yugen.bundler.wallet.submit_cost] : v >= 1 && v <= 1000 && floor(v) == v]) && n.yugen.bundler.wallet.submit_cost <= n.yugen.bundler.wallet.burst &&
+        alltrue([for v in [n.yugen.bundler.wallet.pending, n.yugen.bundler.wallet.inflight] : v >= 1 && v <= 256 && floor(v) == v]) &&
+        n.yugen.bundler.wallet.conn_rate_limit >= 1 && n.yugen.bundler.wallet.conn_rate_limit <= 10000 && floor(n.yugen.bundler.wallet.conn_rate_limit) == n.yugen.bundler.wallet.conn_rate_limit
+      ))
     )])
-    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle, sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; whole numbers."
+    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle, sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; wallet: port 1024-65535 and not the bundler's port, rate_per_s above 0 to 100, burst and submit_cost 1-1000 (submit_cost at most burst), pending and inflight 1-256, conn_rate_limit 1-10000; whole numbers."
   }
   validation {
     condition = alltrue([for k, n in var.networks : try(n.yugen.host, null) == null ? true : (

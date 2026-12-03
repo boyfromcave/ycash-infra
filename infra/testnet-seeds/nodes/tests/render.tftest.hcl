@@ -1081,7 +1081,7 @@ run "yugen_bundler_host" {
   assert {
     condition = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).yugen.bundler) == jsonencode({
       activation_height = 600000, auth = "prover:abcdefghijklmnopqrstuvwxyz0123", b2timeout_s = 600, b2workers = 0, hostname = "bundler.example.org",
-    max_bundle = 4, mem_limit_mb = 24576, min_deliver_transfers = 1, network = 1, per_block = 4, port = 18240, predict_a_ms = 0, predict_b_internal_ms = 0, predict_b_top_ms = 0, sub_leaves = 4 })
+    max_bundle = 4, mem_limit_mb = 24576, min_deliver_transfers = 1, network = 1, per_block = 4, port = 18240, predict_a_ms = 0, predict_b_internal_ms = 0, predict_b_top_ms = 0, sub_leaves = 4, wallet = null })
     error_message = "the bundler's config: its name, height, credential, the defaults, the testnet network byte"
   }
   assert {
@@ -1089,9 +1089,60 @@ run "yugen_bundler_host" {
     error_message = "a bundler host: 443 and 80 for its proxy, and its node's P2P port"
   }
   assert {
-    condition     = output.yugens["yb-fast"].bundler == "https://bundler.example.org" && output.yugens["yb-fast"].host == null
+    condition     = output.yugens["yb-fast"].bundler == "https://bundler.example.org" && output.yugens["yb-fast"].host == null && output.yugens["yb-fast"].bundler_wallet == null
     error_message = "the bundler's URL is an output"
   }
+}
+
+run "yugen_bundler_wallet_route" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.60" }
+    }
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          bundler     = { hostname = "bundler.example.org", activation_height = 600000, wallet = {} }
+        }
+      }
+    }
+    yugen_bundler_auth = "prover:abcdefghijklmnopqrstuvwxyz0123"
+  }
+  assert {
+    condition = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).yugen.bundler.wallet) == jsonencode({
+    burst = 30, conn_rate_limit = 120, inflight = 16, pending = 4, port = 18241, rate_per_s = 2, submit_cost = 10 })
+    error_message = "the wallet route's defaults reach the host's config"
+  }
+  assert {
+    condition     = output.yugens["yb-fast"].bundler_wallet == "https://bundler.example.org/wallet"
+    error_message = "the open wallet route's URL is an output"
+  }
+}
+
+run "yugen_bundler_wallet_route_refused" {
+  command = plan
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.60" }
+    }
+    networks = {
+      yb-fast = {
+        profile = "fast"
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+          proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          bundler     = { hostname = "bundler.example.org", activation_height = 600000, wallet = { port = 18240 } }
+        }
+      }
+    }
+    yugen_bundler_auth = "prover:abcdefghijklmnopqrstuvwxyz0123"
+  }
+  expect_failures = [var.networks]
 }
 
 run "yugen_client_wallet" {
