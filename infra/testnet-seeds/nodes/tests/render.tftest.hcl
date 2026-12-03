@@ -1094,6 +1094,43 @@ run "yugen_bundler_host" {
   }
 }
 
+run "yugen_client_wallet" {
+  variables {
+    seeds = {
+      "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.62" }
+    }
+    networks = {
+      yb-fast = { profile = "fast", yugen_client = { bundlers = ["https://bundler.example.org"] } }
+    }
+    yugen_bundler_auth = "prover:abcdefghijklmnopqrstuvwxyz0123"
+  }
+  assert {
+    condition = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).yugen_client) == jsonencode({
+    auth = "prover:abcdefghijklmnopqrstuvwxyz0123", bundlers = ["https://bundler.example.org"], wait_blocks = 8 })
+    error_message = "a Yugen wallet's bundlers, the default wait and the credential reach the config"
+  }
+  assert {
+    condition     = !strcontains(jsondecode(base64decode(output.network_configs["yb-fast"])).extra_args, "yugenbundler")
+    error_message = "the bundler URLs (with the credential) never reach the command line"
+  }
+}
+
+run "refuses_yugen_client_without_a_wallet" {
+  command = plan
+  variables {
+    networks = { yb-fast = { profile = "fast", extra_args = "-disablewallet", yugen_client = { bundlers = ["https://bundler.example.org"] } } }
+  }
+  expect_failures = [var.networks]
+}
+
+run "refuses_yugen_client_url_with_credentials" {
+  command = plan
+  variables {
+    networks = { yb-fast = { profile = "fast", yugen_client = { bundlers = ["https://u:p@bundler.example.org"] } } }
+  }
+  expect_failures = [var.networks]
+}
+
 run "yugen_mailbox_host" {
   variables {
     seeds = {

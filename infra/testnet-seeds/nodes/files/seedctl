@@ -80,6 +80,11 @@ check_config() { # file name
     and (.node_args | test("^[A-Za-z0-9=:._ -]*$"))
     and (.extra_args | test("^[A-Za-z0-9=:._,/ +-]*$"))
     and (.dnsseed | type == "boolean")
+    and (.yugen_client == null or (
+      (.yugen_client.bundlers | length >= 1 and length <= 4)
+      and (.yugen_client.bundlers | all(test("^https://[a-z0-9.-]+(:[0-9]{1,5})?/?$")))
+      and (.yugen_client.wait_blocks | type == "number")
+      and ((.yugen_client.auth // "") | test("^([A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128})?$"))))
     and (.peers | all(test("^[0-9.]+:[0-9]+$")))
     and (.prefix == null or (
       (.prefix.base_url | test("^https://[A-Za-z0-9._~/%-]+$"))
@@ -138,6 +143,8 @@ qt_of() { [ "$(cfg "$1" '.pool.quote != null' 2>/dev/null)" = true ]; }   # conf
 at_of() { [ "$(cfg "$1" '.attestors != null' 2>/dev/null)" = true ]; }   # config file
 yg_of() { [ "$(cfg "$1" '.yugen != null' 2>/dev/null)" = true ]; }
 rs_of() { [ "$(cfg "$1" '.rpc_serve != null' 2>/dev/null)" = true ]; }     # config file: a shared node
+yc_of() { [ "$(cfg "$1" '.yugen_client != null' 2>/dev/null)" = true ]; }  # config file: a wallet that sends Yugen through bundlers
+ce_of() { rs_of "$1" || yc_of "$1"; }                                       # config file: NET/rpcauth.env is written
 nr_of() { [ "$(cfg "$1" '.node_remote != null' 2>/dev/null)" = true ]; }   # config file: no node, a relay
 nr_host() { jq -r --arg s "$SEED_NAME" '.node_remote.per_seed[$s] // .node_remote.host // empty' "$1"; }   # file
 on_host() { jq -e --arg s "$SEED_NAME" '.hosts == null or (.hosts | index($s) != null)' "$1" >/dev/null 2>&1; }   # file
@@ -287,7 +294,7 @@ dinspect() { # format container default
 # are added while a framed prefix waits to be imported; ZMQ (zmq_port) only after that. An
 # explorer's node: RPC for its backend network, ZMQ on its backend address (seedctl-explorer); a
 # lightwallet's likewise (seedctl-lightwallet), and an x402 host's (seedctl-x402).
-# A shared node's clients, one rpcauth line each (user:salt$hmac, as share/rpcauth makes them: the
+# A shared node's clients, one rpcauth line each (and a Yugen wallet's yugenbundler= lines) (user:salt$hmac, as share/rpcauth makes them: the
 # HMAC-SHA256 of the password keyed by the salt) in NET/rpcauth.env, root only: the image writes
 # YCASHD_CONF_EXTRA into ycash.conf. Compose reads a single-quoted value literally, newlines and $
 # included; the file is never sourced. The salt is fixed per network and user, so an unchanged
@@ -299,7 +306,15 @@ rpcauth_env() { # net file
     mac=$(printf '%s' "$pw" | openssl dgst -sha256 -hmac "$salt" -r | cut -d' ' -f1)
     lines="$lines${lines:+$'\n'}rpcauth=$user:$salt\$$mac"
     log "$net: RPC client $name ($user)"
-  done < <(jq -r '.rpc_serve.clients[] | [.name, .user, .password] | @tsv' "$f")
+  done < <(jq -r '(.rpc_serve.clients // [])[] | [.name, .user, .password] | @tsv' "$f")
+  # a wallet that sends Yugen through bundlers (yugen_client): ycashd -yugenbundler, the credential
+  # in each URL's user part (HTTP basic), here and never on a command line
+  if yc_of "$f"; then
+    lines="$lines${lines:+$'\n'}$(jq -r '.yugen_client as $c | ($c.auth // "") as $a
+      | "yugenbundler=" + ([$c.bundlers[] | if $a == "" then . else sub("^https://"; "https://" + $a + "@") end] | join(","))
+      + "\nyugenbundlerwait=\($c.wait_blocks)"' "$f")"
+    log "$net: Yugen bundlers $(cfg "$f" '.yugen_client.bundlers | join(",")')"
+  fi
   (umask 077; printf "YCASHD_CONF_EXTRA='%s'\n" "$lines" > "$D/$net/rpcauth.env.new")
   if cmp -s "$D/$net/rpcauth.env.new" "$D/$net/rpcauth.env"; then rm -f "${D:?}/${net:?}/rpcauth.env.new"; else mv -f "$D/$net/rpcauth.env.new" "$D/$net/rpcauth.env"; fi
 }
@@ -374,7 +389,7 @@ services:
     container_name: ycashd-$net
     restart: unless-stopped
     network_mode: host
-    env_file: [$D/$net/rpc.env, $R/node.env$(if rs_of "$f"; then printf ', %s' "$D/$net/rpcauth.env"; fi)]
+    env_file: [$D/$net/rpc.env, $R/node.env$(if ce_of "$f"; then printf ', %s' "$D/$net/rpcauth.env"; fi)]
     volumes: ["$N:/var/lib/ycash"$yv]
     stop_grace_period: 180s
     logging: { driver: json-file, options: { max-size: 50m, max-file: "4" } }
@@ -592,7 +607,7 @@ apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   grow_data
   # an explorer's, a lightwallet's or an x402 host's config carries the certificate contact: root
   # only (applied.json keeps the mode)
-  if ex_of "$tmp" || lw_of "$tmp" || x4_of "$tmp" || rs_of "$tmp" || nr_of "$tmp"; then chmod 0600 "$tmp"; fi
+  if ex_of "$tmp" || lw_of "$tmp" || x4_of "$tmp" || rs_of "$tmp" || yc_of "$tmp" || nr_of "$tmp"; then chmod 0600 "$tmp"; fi
   mkdir -p "$N"
   # the node's credential: a remote node's (node_remote: this host's login there) from the config;
   # otherwise made here once, never leaving the host. A shared node (rpc_serve) keeps its own local
@@ -605,7 +620,7 @@ apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   elif [ ! -s "$D/$net/rpc.env" ] || ! grep -qx 'YCASHD_RPC_USER=seed' "$D/$net/rpc.env"; then
     (umask 077; printf 'YCASHD_RPC_USER=seed\nYCASHD_RPC_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$D/$net/rpc.env")
   fi
-  if rs_of "$tmp"; then rpcauth_env "$net" "$tmp"; else rm -f "${D:?}/${net:?}/rpcauth.env"; fi
+  if ce_of "$tmp"; then rpcauth_env "$net" "$tmp"; else rm -f "${D:?}/${net:?}/rpcauth.env"; fi
   if ! nr_of "$tmp"; then
     job_phase "preparing the chain (prefix download and framing when the datadir is empty)"
     bootstrap "$net" "$tmp"
