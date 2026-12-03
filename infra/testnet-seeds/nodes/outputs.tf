@@ -90,6 +90,8 @@ output "yugens" {
   value = { for k, n in local.enabled : k => {
     tools   = n.yugen.tools_image
     bundler = n.yugen.bundler == null ? null : "https://${n.yugen.bundler.hostname}"
+    # the open wallet route (no credential), when the bundler has one
+    bundler_wallet = try(n.yugen.bundler.wallet, null) == null ? null : "https://${n.yugen.bundler.hostname}/wallet"
     host = n.yugen.host == null ? null : {
       image = n.yugen.host.image
       hosts = length(n.yugen.host.per_seed) > 0 ? { for s, h in n.yugen.host.per_seed : s => { id = h.id, url = "https://${h.hostname}" } } : { for s in local.seed_keys : s => { id = n.yugen.host.id, url = "https://${n.yugen.host.hostname}" } }

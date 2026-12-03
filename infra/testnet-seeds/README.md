@@ -1055,6 +1055,17 @@ network's `yugen` does three things on its host (files/seedctl-yugen):
   every lease expires before its proof arrives and no bundle is finished). `activation_height` is the release's Yugen height (0 is refused, so a
   placeholder never plans); `--network 1` (testnet). The node keeps no wallet, unless it is a shared
   node (`rpc_serve`, "Shared nodes"), whose wallet an x402 host on it uses.
+  `wallet` (default none; `wallet = {}` for the defaults) opens the bundler to every wallet without
+  a credential (lead architect, 2026-12-03; yugen-bundler `docs/open-wallet-route.md`):
+  `https://<hostname>/wallet` serves `submittransfer` and `gettransferstatus` only, from a second
+  listener on 127.0.0.1:`port` (18241), every other path stays the provers' with the credential. The
+  bundler limits each client (the address Caddy puts last in `X-Forwarded-For`): a token bucket
+  (`rate_per_s` 2, `burst` 30, a submission `submit_cost` 10 tokens), `pending` 4 transfers at once,
+  `inflight` 16 requests in all; a body holds one transaction (4 MB at the proxy, 3.5 MiB at the
+  bundler). At the proxy, new connections to 443 above `conn_rate_limit` (120) a minute per address
+  (bursts of twice that) are dropped (`hashlimit` in INPUT, removed with the option). Over the
+  limits a wallet gets HTTP 429 (`-43`) and retries later, tries another bundler or falls back to a
+  leaf.
 - **`host`: yugen-hostd**, the Yugen mailbox / PIR host of lightwalletd-dd (`yugen/docs/yugen-host.md`
   in that repository; `images/yugen-hostd`, `yugen-hostd-image.yml`), host `id` (H0, H1), on the
   node's RPC, its JSON-RPC on 127.0.0.1:`port`, no auth (wallets query and upload). Its

@@ -28,9 +28,13 @@ yg_bundler_opts() {
   cfg "$1" '[(.yugen.bundler.min_deliver_transfers // 1 | select(. > 1) | "--min-deliver-transfers", tostring),
              (.yugen.bundler.predict_a_ms // 0 | select(. > 0) | "--predict-a-ms", tostring),
              (.yugen.bundler.predict_b_internal_ms // 0 | select(. > 0) | "--predict-b-internal-ms", tostring),
-             (.yugen.bundler.predict_b_top_ms // 0 | select(. > 0) | "--predict-b-top-ms", tostring)]
+             (.yugen.bundler.predict_b_top_ms // 0 | select(. > 0) | "--predict-b-top-ms", tostring),
+             (.yugen.bundler.wallet // empty | "--wallet-listen", "127.0.0.1:\(.port)", "--wallet-trust-forwarded",
+               "--wallet-rate", (.rate_per_s | tostring), "--wallet-burst", (.burst | tostring), "--wallet-submit-cost", (.submit_cost | tostring),
+               "--wallet-pending", (.pending | tostring), "--wallet-inflight", (.inflight | tostring))]
             | map(", \"" + . + "\"") | join("")'
 }
+yg_wallet_of() { [ "$(cfg "$1" '.yugen.bundler.wallet != null' 2>/dev/null)" = true ]; }   # config file
 yg_host_of() { [ "$(cfg "$1" '.yugen.host != null' 2>/dev/null)" = true ]; }         # config file
 # this host's own hostname or id: per_seed[SEED_NAME] for a pair in one root, else the host's own fields
 yg_h() { jq -r --arg s "$SEED_NAME" --arg k "$2" '((.yugen.host.per_seed // {})[$s] // {})[$k] // .yugen.host[$k] // ""' "$1"; }   # file field
@@ -62,6 +66,12 @@ yugen_check() { # file name
       and (.yugen.bundler.mem_limit_mb | whole(2048; 524288))
       and ((.yugen.bundler.min_deliver_transfers // 1) | whole(1; 64))
       and ([.yugen.bundler.predict_a_ms // 0, .yugen.bundler.predict_b_internal_ms // 0, .yugen.bundler.predict_b_top_ms // 0] | all(whole(0; 3600000)))
+      and (.yugen.bundler.wallet == null or (.yugen.bundler.wallet as $w | .yugen.bundler.port as $p |
+        ($w.port | whole(1024; 65535)) and $w.port != $p
+        and ($w.rate_per_s | type == "number" and . > 0 and . <= 100)
+        and ([$w.burst, $w.submit_cost] | all(whole(1; 1000))) and $w.submit_cost <= $w.burst
+        and ([$w.pending, $w.inflight] | all(whole(1; 256)))
+        and ($w.conn_rate_limit | whole(1; 10000))))
       and (.yugen.bundler.network == 1)))
     and (.yugen.host == null or (
       (((.yugen.host.per_seed // {})[$seed] // {}).hostname // .yugen.host.hostname | dns)
@@ -180,6 +190,7 @@ $log
 		-Server
 		Strict-Transport-Security "max-age=31536000"
 	}
+$(yugen_wallet_route "$f")
 	reverse_proxy 127.0.0.1:$port {
 		flush_interval -1
 	}
@@ -190,11 +201,44 @@ $log
 CADDY
 }
 
+# The bundler's open wallet route (yugen-bundler docs/open-wallet-route.md): /wallet goes to the
+# wallet listener (submittransfer and gettransferstatus, no credential; one transaction a body, 4 MB),
+# which keys its per-client limits on the X-Forwarded-For entry Caddy sets; everything else goes to
+# the credentialed listener as before. The upstream may take up to 330 s to answer (the
+# node check's 300 s); Caddy's read_header (10 s) holds for both.
+yugen_wallet_route() { # file
+  yg_bundler_of "$1" && yg_wallet_of "$1" || return 0
+  printf '\thandle /wallet {\n\t\trequest_body {\n\t\t\tmax_size 4MB\n\t\t}\n\t\treverse_proxy 127.0.0.1:%s {\n\t\t\ttransport http {\n\t\t\t\tresponse_header_timeout 330s\n\t\t\t}\n\t\t}\n\t}\n' "$(cfg "$1" .yugen.bundler.wallet.port)"
+}
+
+# New TCP connections to the bundler's proxy (443), per client address: above
+# yugen.bundler.wallet.conn_rate_limit a minute (bursts of twice that) the SYN is dropped before it
+# reaches Caddy, so one address cannot hold the proxy's sockets through fresh connections; requests
+# inside a kept-alive connection meet the bundler's own per-client limits. Host networking: the
+# INPUT chain. A changed limit replaces the rule (found by its name); no wallet route, no rule.
+yugen_conn_limit() { # net file
+  local n rule="" r c=INPUT
+  if yg_bundler_of "$2" && yg_wallet_of "$2"; then
+    n=$(cfg "$2" .yugen.bundler.wallet.conn_rate_limit)
+    rule="-p tcp --dport 443 -m conntrack --ctstate NEW -m hashlimit --hashlimit-above $n/minute --hashlimit-burst $((n * 2)) --hashlimit-mode srcip --hashlimit-name ybundler-$1 -j DROP"
+    # shellcheck disable=SC2086  # the rule is words
+    ! iptables -C "$c" $rule 2>/dev/null || return 0
+  fi
+  # an older limit of this name (changed, or the route turned off) goes first
+  while IFS= read -r r; do
+    # shellcheck disable=SC2086
+    [ -z "$r" ] || iptables -D "$c" ${r#-A "$c" } 2>/dev/null || true
+  done < <(iptables -S "$c" 2>/dev/null | grep -F -- "--hashlimit-name ybundler-$1 " || true)
+  # shellcheck disable=SC2086
+  [ -z "$rule" ] || iptables -I "$c" 1 $rule || die "could not install the connection limit for the bundler's proxy"
+}
+
 # render's yugen services, after the node (host networking, as the pool: each service on loopback;
 # an owner rule keeps each uid from the instance metadata service). Not while the prefix is imported:
 # both follow the chain from Yugen's activation; prefix-check renders them once the import is done.
 render_yugen() { # net file loadblock-flags
   local net=$1 f=$2 importing=$3 R="$O/net/$1" Y="$D/$1/yugen" rpc
+  yugen_conn_limit "$net" "$f"
   yg_bundler_of "$f" || yg_host_of "$f" || return 0
   [ -z "$importing" ] || return 0
   rpc=$(cfg "$f" .rpc_port)
