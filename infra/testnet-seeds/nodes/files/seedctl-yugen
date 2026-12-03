@@ -176,6 +176,7 @@ yugen_caddyfile() { # net file
 		protocols h1 h2
 		timeouts {
 			read_header 10s
+			read_body 300s
 			idle 5m
 		}
 	}
@@ -204,7 +205,10 @@ CADDY
 # The bundler's open wallet route (yugen-bundler docs/open-wallet-route.md): /wallet goes to the
 # wallet listener (submittransfer and gettransferstatus, no credential; one transaction a body, 4 MB),
 # which keys its per-client limits on the X-Forwarded-For entry Caddy sets; everything else goes to
-# the credentialed listener as before. The upstream may take up to 330 s to answer (the
+# the credentialed listener as before. Defence in depth: the bundler's wallet listener has socket
+# timeouts of its own (its head due within 10 s, yugen-bundler docs/open-wallet-route.md); the
+# proxy's read_header (10 s) and read_body (300 s, every route: a prover's largest upload fits it)
+# also end a client that goes silent in its head or mid-body, on every Yugen route. The upstream may take up to 330 s to answer (the
 # node check's 300 s); Caddy's read_header (10 s) holds for both.
 yugen_wallet_route() { # file
   yg_bundler_of "$1" && yg_wallet_of "$1" || return 0

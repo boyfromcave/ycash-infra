@@ -47,7 +47,7 @@ o=$(yg_bundler_opts "$T/w.json")
 [ "$o" = ', "--wallet-listen", "127.0.0.1:18241", "--wallet-trust-forwarded", "--wallet-rate", "2", "--wallet-burst", "30", "--wallet-submit-cost", "10", "--wallet-pending", "4", "--wallet-inflight", "16"' ] || fail "wallet flags: $o"
 cf=$(yugen_caddyfile yb-fast "$T/w.json")
 grep -q $'^\thandle /wallet {$' <<<"$cf" && grep -q $'^\t\treverse_proxy 127.0.0.1:18241 {$' <<<"$cf" && grep -q $'^\t\t\tmax_size 4MB$' <<<"$cf" || fail "no /wallet route: $cf"
-grep -q $'^\treverse_proxy 127.0.0.1:18240 {$' <<<"$cf" && grep -q $'^\t\tmax_size 64MB$' <<<"$cf" || fail "the provers' route changed: $cf"
+grep -q $'^\t\t\tread_header 10s$' <<<"$cf" && grep -q $'^\t\t\tread_body 300s$' <<<"$cf" && grep -q $'^\treverse_proxy 127.0.0.1:18240 {$' <<<"$cf" && grep -q $'^\t\tmax_size 64MB$' <<<"$cf" || fail "the provers' route changed: $cf"
 yugen_conn_limit yb-fast "$T/w.json"
 yugen_conn_limit yb-fast "$T/w.json"
 [ "$(cat "$RULES")" = "-A INPUT -p tcp --dport 443 -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 120/minute --hashlimit-burst 240 --hashlimit-mode srcip --hashlimit-name ybundler-yb-fast -j DROP" ] || fail "rule: $(cat "$RULES")"
