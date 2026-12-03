@@ -166,7 +166,8 @@ locals {
       log_level            = n.explorer.log_level
       pg_shared_buffers_mb = n.explorer.pg_shared_buffers_mb
       node_mem_limit_mb    = n.explorer.node_mem_limit_mb
-    }, n.explorer.p2p_inbound ? { p2p_inbound = true } : {}, n.explorer.pools == null ? {} : { pools = n.explorer.pools }) },
+      }, n.explorer.p2p_inbound ? { p2p_inbound = true } : {}, n.explorer.pools == null ? {} : { pools = n.explorer.pools },
+    n.explorer.image_auth == null ? {} : { image_auth = n.explorer.image_auth }) },
     # The light-wallet server beside this network's node (files/seedctl-lightwallet).
     n.lightwallet == null ? {} : { lightwallet = {
       hostname          = n.lightwallet.hostname

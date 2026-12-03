@@ -29,6 +29,11 @@ explorer_check() { # file name
     and (.explorer.tls | type == "boolean")
     and ((.explorer.image == null) != (.explorer.build == null))
     and (.explorer.image == null or (.explorer.image | test($digest)))
+    and (.explorer.image_auth == null or (
+      .explorer.image != null
+      and (.explorer.image_auth.parameter | test("^(/[A-Za-z0-9_.-]+){1,8}$"))
+      and (.explorer.image_auth.user | test("^[A-Za-z0-9-]{1,39}$"))
+      and (.explorer.image | startswith("ghcr.io/"))))
     and (.explorer.build == null or (
       (.explorer.build.repo | test("^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))
       and (.explorer.build.commit | test("^[0-9a-f]{40}$"))
@@ -175,10 +180,14 @@ explorer_image() { # file
   fi
 }
 
-# compose pull's service list: empty (every service) unless Inzyght's image is built here, which is
-# never pulled.
+# Is Inzyght's image made on this host, outside compose: built (explorer.build), or a private image
+# pulled with a short-lived login (explorer.image_auth, explorer_private_pull)?
+ex_local() { [ "$(cfg "$1" '.explorer.build != null or .explorer.image_auth != null')" = true ]; }   # file
+
+# compose pull's service list: empty (every service) unless Inzyght's image is made here (built, or
+# pulled privately by explorer_build), which compose never pulls.
 pull_services() { # file
-  if [ "$(cfg "$1" '.explorer.build != null')" = true ]; then
+  if ex_local "$1"; then
     echo "ycashd postgres proxy$(if pools_of "$1" && grep -q '^  pools:' "$O/net/$(cfg "$1" .name)/compose.yaml" 2>/dev/null; then echo " pools"; fi)"
   fi
   return 0
@@ -200,7 +209,7 @@ explorer_pools_files() { # net
 # Can Inzyght be started? A published image is pulled by compose; a built one must be on the host.
 # render_explorer leaves the service out otherwise, so a missing image never keeps the node down.
 explorer_image_ready() { # file
-  [ "$(cfg "$1" '.explorer.build != null')" = true ] || return 0
+  ex_local "$1" || return 0
   docker image inspect "$(explorer_image "$1")" >/dev/null 2>&1
 }
 
@@ -236,8 +245,51 @@ explorer_gc() { # the image to keep
 # commits and the compile runs with no network (the Dockerfile). About 2 GB of memory with 2 jobs.
 # Returns 1 on any failure, with the reason in NET/explorer/build-failed (callers start the rest
 # without Inzyght); every step is checked explicitly, since callers run it in a condition.
+# A private image (explorer.image_auth): the host reads the registry token itself, at pull time, from
+# the SSM Parameter Store SecureString explorer.image_auth.parameter through its instance role (IMDSv2
+# credentials, a SigV4-signed GetParameter by curl; the AWS CLI is not installed). The login lives in
+# a throwaway DOCKER_CONFIG for this one pull and is logged out and deleted at once: no credential
+# stays on the host, and the token never travels in an SSM command. Any failure leaves Inzyght out
+# (render) and keeps the node, PostgreSQL and the proxy up.
+ssm_secure_parameter() { # name
+  local t r cr region body
+  t=$(curl -sS --fail --max-time 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token) || return 1
+  r=$(curl -sS --fail --max-time 5 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/iam/security-credentials/) || return 1
+  cr=$(curl -sS --fail --max-time 5 -H "X-aws-ec2-metadata-token: $t" "http://169.254.169.254/latest/meta-data/iam/security-credentials/${r%%$'\n'*}") || return 1
+  region=$(curl -sS --fail --max-time 5 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/placement/region) || return 1
+  [[ "$region" =~ ^[a-z0-9-]+$ ]] || return 1
+  body=$(jq -cn --arg n "$1" '{Name: $n, WithDecryption: true}')
+  # the keys go to curl on stdin (--config -), never on its command line
+  jq -r '"user = \"" + .AccessKeyId + ":" + .SecretAccessKey + "\"\nheader = \"x-amz-security-token: " + .Token + "\""' <<<"$cr" \
+    | curl -sS --fail --max-time 15 --config - --aws-sigv4 "aws:amz:$region:ssm" \
+        -H 'Content-Type: application/x-amz-json-1.1' -H 'X-Amz-Target: AmazonSSM.GetParameter' \
+        --data "$body" "https://ssm.$region.amazonaws.com/" \
+    | jq -er '.Parameter.Value'
+}
+
+explorer_private_pull() { # net file
+  local net=$1 f=$2 E="$D/$1/explorer" img tok dc rc=0
+  img=$(cfg "$f" .explorer.image) || return 1
+  mkdir -p "$E" || return 1
+  if docker image inspect "$img" >/dev/null 2>&1; then rm -f "$E/build-failed"; return 0; fi
+  tok=$(ssm_secure_parameter "$(cfg "$f" .explorer.image_auth.parameter)") || {
+    explorer_build_failed "$net" "the registry token could not be read from SSM Parameter Store (explorer.image_auth.parameter; the instance role, the parameter)"; return 1; }
+  dc=$(mktemp -d) || return 1
+  printf '%s' "$tok" | DOCKER_CONFIG=$dc docker login ghcr.io -u "$(cfg "$f" .explorer.image_auth.user)" --password-stdin >/dev/null 2>&1 || rc=1
+  tok=""
+  if [ "$rc" = 0 ]; then retry env DOCKER_CONFIG="$dc" docker pull -q "$img" >/dev/null || rc=2; fi
+  DOCKER_CONFIG=$dc docker logout ghcr.io >/dev/null 2>&1 || true
+  rm -rf "$dc"
+  case $rc in
+    0) rm -f "$E/build-failed"; log "$net: pulled the private Inzyght image $img" ;;
+    1) explorer_build_failed "$net" "docker login ghcr.io was refused (the token in explorer.image_auth.parameter)"; return 1 ;;
+    *) explorer_build_failed "$net" "the private Inzyght image $img could not be pulled"; return 1 ;;
+  esac
+}
+
 explorer_build() { # net file
   local net=$1 f=$2 E="$D/$1/explorer" img sha c ok="" dir
+  if [ "$(cfg "$f" '.explorer.image_auth != null')" = true ]; then explorer_private_pull "$net" "$f"; return; fi
   [ "$(cfg "$f" '.explorer.build != null')" = true ] || return 0
   img=$(explorer_image "$f") && sha=$(cfg "$f" .explorer.build.context_sha256) || return 1
   mkdir -p "$E" || return 1

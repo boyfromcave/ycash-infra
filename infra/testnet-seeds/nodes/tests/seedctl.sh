@@ -57,6 +57,12 @@ case "$1" in
     for a in "$@"; do last=$a; done; prev=""; for a in "$@"; do [ "$prev" = -t ] && echo "$a" >> "$FAKE_IMAGES"; prev=$a; done
     [ -s "$last/Dockerfile" ] && [ -x "$last/entrypoint.sh" ] || exit 1 ;;
   buildx) [ -z "${FAKE_NO_BUILDX:-}" ] || [ -e "$FAKE_IMAGES.buildx" ]; exit ;;
+  # a private pull (explorer.image_auth): login only into a throwaway DOCKER_CONFIG, the token on stdin
+  login) cat > "$LOG.login"; echo "login config=${DOCKER_CONFIG:-default}" >> "$LOG"
+    [ -n "${DOCKER_CONFIG:-}" ] && [ -z "${FAKE_LOGIN_FAIL:-}" ] || exit 1
+    echo ok > "$DOCKER_CONFIG/config.json"; exit ;;
+  logout) echo "logout config=${DOCKER_CONFIG:-default}" >> "$LOG"; rm -f "${DOCKER_CONFIG:-/nonexistent}/config.json"; exit ;;
+  pull) [ -s "${DOCKER_CONFIG:-/nonexistent}/config.json" ] || exit 1; echo "${!#}" >> "$FAKE_IMAGES"; exit ;;
   exec)
     case "$2" in postgres-*) echo 510796; exit 0 ;;
       # lightwalletd's lwdinfo: GetLightdInfo and the latest block (FAKE_LWD_HEIGHT), or no answer
@@ -157,6 +163,12 @@ case "$*" in
       starting) printf 'HTTP/2 503\r\n\r\n' > "$hdr"; echo 503 ;;
       down) echo 000; exit 7 ;;
     esac ;;
+  # the instance metadata service and SSM GetParameter (seedctl-explorer ssm_secure_parameter)
+  *169.254.169.254/latest/api/token*) [ -z "${FAKE_IMDS_DOWN:-}" ] || exit 7; echo imdstoken ;;
+  *security-credentials/) echo seed-role ;;
+  *security-credentials/seed-role*) echo '{"AccessKeyId":"AKFAKE","SecretAccessKey":"SKFAKE","Token":"STFAKE"}' ;;
+  *placement/region*) echo xx-test-1 ;;
+  *AmazonSSM.GetParameter*) cat > "$LOG.ssmin"; echo '{"Parameter":{"Name":"/ycash/test/ghcr","Value":"ghp_faketoken"}}' ;;
   *127.0.0.1:3334/status*) echo '{"nodeUp":true,"height":510432,"templateAgeSeconds":0,"miners":2,"connections":2,"accepted":1,"rejected":0,"lastSubmitVerdict":"accepted","payout":"smFo5fMXqQU2CTMv97yXCu4kbcKbaooMRLb","equihash":"192,7","shares":9,"stale":4,"highHash":3,"shareRatio":32,"uptimeSeconds":60,"minersByKind":{"p2pkh":1,"p2sh":0,"pq":0,"sapling":1,"fixed":0},"minerList":[{"id":0,"kind":"p2pkh","address":"smFo5fMXqQU2CTMv97yXCu4kbcKbaooMRLb","label":null},{"id":1,"kind":"sapling","address":"ytestsapling1example","label":"rig1"}],"coinbaseCall":true,"pairs":{"addresses":1,"waiting":0,"inFlight":0,"concurrency":2,"requests":3,"failures":0,"lastRoundTripMs":180},"minBlockInterval":60,"nextBlockInSeconds":12,"held":null,"heldStale":0,"paceCandidates":5}' ;;
   *) exit 7 ;;
 esac
@@ -474,6 +486,32 @@ touch "$D/yb-fast/explorer/pg/PG_VERSION" "$D/yb-fast/explorer/caddy/data/cert"
 "$SEEDCTL" reset yb-fast "$EXPL" 2>/dev/null
 [ ! -e "$D/yb-fast/explorer/pg/PG_VERSION" ] && [ -e "$D/yb-fast/explorer/caddy/data/cert" ] && grep -qx "INZYGHT_DB_PASSWORD=$pgpw" "$D/yb-fast/explorer/pg.env" || fail "reset: the index goes with the chain; the certificate and the secrets stay"
 ok "reset: the index is wiped with the chain, the certificate kept"
+# a private image (explorer.image_auth): the host reads the token from SSM itself, logs in to a
+# throwaway config for the pull, logs out and deletes it; the token is never in a command line, a
+# log or a rendered file; a failed read or login keeps Inzyght out and the rest up
+PIMG=ghcr.io/example/inzyght@sha256:5555555555555555555555555555555555555555555555555555555555555555
+PRIV=$(echo "$EXPL" | base64 -d | jq -c --arg i "$PIMG" '.explorer.build = null | .explorer.image = $i | .explorer.image_auth = {parameter: "/ycash/test/ghcr", user: "example"}' | b64)
+: > "$FAKE_IMAGES"; : > "$LOG"
+"$SEEDCTL" apply yb-fast "$PRIV" 2>"$T/err" || { cat "$T/err"; fail "apply with a private image"; }
+grep -qF "$PIMG" "$FAKE_IMAGES" && grep -q 'container_name: inzyght-yb-fast' "$c" && grep -q 'docker compose .* pull -q ycashd postgres proxy' "$LOG" || fail "the private image pulled by seedctl, never by compose"
+grep -q '^login config=/' "$LOG" && grep -q '^logout config=/' "$LOG" && ! grep -q 'config=default' "$LOG" && grep -qx ghp_faketoken "$LOG.login" || fail "login and logout in a throwaway DOCKER_CONFIG, the token on stdin"
+grep -q '"Name":"/ycash/test/ghcr","WithDecryption":true' "$LOG" && grep -q 'aws:amz:xx-test-1:ssm' "$LOG" && grep -q 'AKFAKE:SKFAKE' "$LOG.ssmin" && ! grep -q -e ghp_faketoken -e SKFAKE "$LOG" && ! grep -rq ghp_faketoken "$O/net/yb-fast" "$D/yb-fast" || fail "the token and the role keys never on a command line, in a log or a file"
+[ -z "$(find "${TMPDIR:-/tmp}" -maxdepth 2 -name config.json -path '*/tmp.*' -newer "$T/err" 2>/dev/null)" ] || fail "a docker config left behind"
+ok "a private Inzyght image: token from SSM via the instance role, a login for the pull only, logged out and deleted"
+: > "$FAKE_IMAGES"; : > "$LOG"
+if FAKE_IMDS_DOWN=1 "$SEEDCTL" apply yb-fast "$PRIV" 2>"$T/err"; then fail "apply succeeded without the private image"; fi
+grep -q 'registry token could not be read' "$T/err" && grep -q 'container_name: ycashd-yb-fast' "$c" && grep -q 'container_name: proxy-yb-fast' "$c" && ! grep -q 'container_name: inzyght-yb-fast' "$c" || fail "no token: node, PostgreSQL and proxy up, Inzyght left out: $(cat "$T/err")"
+: > "$LOG"
+if FAKE_LOGIN_FAIL=1 "$SEEDCTL" apply yb-fast "$PRIV" 2>"$T/err"; then fail "apply succeeded with a refused login"; fi
+grep -q 'docker login ghcr.io was refused' "$T/err" && grep -q '^logout config=/' "$LOG" && ! grep -q 'container_name: inzyght-yb-fast' "$c" || fail "a refused login: logged out, Inzyght left out"
+rm -rf "$O/net"; : > "$FAKE_IMAGES"; : > "$LOG"
+FAKE_ABSENT=proxy-yb-fast "$SEEDCTL" boot 2>/dev/null
+grep -qF "$PIMG" "$FAKE_IMAGES" && grep -q 'container_name: inzyght-yb-fast' "$c" && [ "$(grep -c '^up ycash-yb-fast$' "$LOG")" = 2 ] || fail "boot on a new instance: the node first, then the private pull and Inzyght"
+"$SEEDCTL" reset yb-fast "$PRIV" 2>/dev/null && grep -q 'container_name: inzyght-yb-fast' "$c" || fail "reset with a private image"
+BADP=$(echo "$PRIV" | base64 -d | jq -c '.explorer.image_auth.parameter = "no-slash"' | b64)
+if "$SEEDCTL" apply yb-fast "$BADP" 2>/dev/null; then fail "accepted a parameter name without a slash"; fi
+ok "a private image that cannot be read or logged in for: the rest runs, Inzyght out; boot and reset pull it again"
+"$SEEDCTL" apply yb-fast "$EXPL" 2>/dev/null || fail "back to the built image"
 BADX=$(echo "$EXPL" | base64 -d | jq -c '.explorer.node_mem_limit_mb = 100' | b64)
 if "$SEEDCTL" apply yb-fast "$BADX" 2>/dev/null; then fail "accepted a node memory limit of 100 MiB"; fi
 MEMX=$(echo "$EXPL" | base64 -d | jq -c '.explorer.node_mem_limit_mb = 3072' | b64)
