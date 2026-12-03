@@ -18,6 +18,17 @@ GitHub repository to clone, for a fork. The explorer host builds this directory 
 seeds module's own revision, with both arguments from its config
 ([`infra/testnet-seeds/README.md`](../../infra/testnet-seeds/README.md), "The explorer").
 
+## The fork
+
+The Ycash developers' fork, [`boyfromcave/inzyght`](https://github.com/boyfromcave/inzyght) (branch
+`upgrade/yugen`; **private** until Inzyght has a licence), carries the edits below in its history and
+adds the Yugen views (Yugen as a first-class pool: bundles, leaves, deposits, withdrawals,
+post-quantum and Yugen addresses; workspace `wt/beta6-list.md` item 4). Build it with
+`INZYGHT_REPO=https://github.com/boyfromcave/inzyght INZYGHT_COMMIT=<sha> INZYGHT_EDITS=0`; the edit
+step then writes `none` to `/opt/inzyght/EDITS`. While the fork is private, the clone in the build
+stage needs a credential the explorer host does not have: build from a public mirror or a local
+checkout until the lead architect decides.
+
 ## How it is built
 
 - The build stage clones `INZYGHT_REPO` (`https://github.com/miodragpop/inzyght`) at `INZYGHT_COMMIT` (a full SHA,

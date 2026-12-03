@@ -20,6 +20,9 @@
 # INZYGHT_COMMIT from its module config (infra/testnet-seeds/README.md, "The explorer").
 ARG INZYGHT_REPO=https://github.com/miodragpop/inzyght
 ARG INZYGHT_COMMIT=17f505f273c053247b59d20270e4d6a7b74994fb
+# INZYGHT_EDITS=0 for the Ycash developers' fork (boyfromcave/inzyght, branch upgrade/yugen), which
+# carries the edits below in its history and adds the Yugen views; 1 (the default) for the author's tree.
+ARG INZYGHT_EDITS=1
 # curl-8_18_0
 ARG CURL_COMMIT=2eebc58c4b8d68c98c8344381a9f6df4cca838fd
 # libzmq v4.3.5
@@ -34,6 +37,7 @@ ARG TRANTOR_COMMIT=63a4e5e164e219dc3bf30cdbfa1462ae5602fa97
 FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS build
 ARG INZYGHT_REPO
 ARG INZYGHT_COMMIT
+ARG INZYGHT_EDITS
 ARG CURL_COMMIT
 ARG ZEROMQ_COMMIT
 ARG GLAZE_COMMIT
@@ -58,6 +62,8 @@ RUN echo "$INZYGHT_COMMIT" | grep -qxE '[0-9a-f]{40}' || { echo "INZYGHT_COMMIT 
 # that moves or fixes a line can never drop an edit silently. Inzyght has no licence, so this file
 # holds no more of its text than the anchors. The edits made are listed in /opt/inzyght/EDITS.
 RUN set -eu; \
+    if [ "$INZYGHT_EDITS" = 0 ]; then echo "none: $INZYGHT_REPO carries them" > /src/EDITS; exit 0; fi; \
+    [ "$INZYGHT_EDITS" = 1 ] || { echo "INZYGHT_EDITS must be 0 or 1" >&2; exit 1; }; \
     edit() { \
       n=$(A="$2" perl -0777 -ne '$n = () = /\Q$ENV{A}\E/g; print $n' "$1") || n=unreadable; \
       [ "$n" = 1 ] || { echo "inzyght edit: the anchor '$2' occurs $n times in $1, not exactly once: Inzyght changed there; review the edit (images/inzyght/README.md)" >&2; exit 1; }; \
