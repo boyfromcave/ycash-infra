@@ -1,6 +1,17 @@
 name: ci
-on: { push: { branches: [upgrade/vault, main, vaults/kogany-compat] }, pull_request: {} }
+# Since 2026-12-02 (CI efficiency): push runs on the integration branches only (a PR branch is
+# tested once, by pull_request); documentation-only changes skip it; a PR's newer push cancels its
+# older run, integration-branch pushes always finish.
+on:
+  push:
+    branches: [upgrade/vault, upgrade/yugen]
+    paths-ignore: &docs ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: *docs
 permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   lint:
     runs-on: ubuntu-latest

@@ -53,7 +53,7 @@ on:
         type: string
         default: 'fec0be1d1152b66f331429bcf4be8cfe85ad0572'
   push:
-    branches: [upgrade/vault, 'claude/**']
+    branches: [upgrade/vault]
     paths:
       - .github/workflows/mainnet-prefix-import.yml
       - bundles/prefix/import/**
@@ -63,6 +63,10 @@ on:
       - bundles/prefix/import/**
 
 permissions: {}
+concurrency:
+  # a PR's newer push cancels its older run; every other run finishes
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit:

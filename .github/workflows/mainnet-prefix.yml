@@ -30,7 +30,7 @@
 name: mainnet-prefix
 on:
   push:
-    branches: [upgrade/vault, "claude/**"]
+    branches: [upgrade/vault]
     paths: [bundles/prefix/**, .github/workflows/mainnet-prefix.yml]
   pull_request:
     paths: [bundles/prefix/**, .github/workflows/mainnet-prefix.yml]
@@ -81,7 +81,7 @@ on:
 permissions: {}
 concurrency:
   group: mainnet-prefix-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # the release name (testnet shadow-fork plan §6.2); the bundle is immutable once published
   RELEASE_TAG: mainnet-prefix-v1

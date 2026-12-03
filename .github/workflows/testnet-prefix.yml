@@ -18,7 +18,7 @@
 name: testnet-prefix
 on:
   push:
-    branches: [upgrade/vault, "claude/**"]
+    branches: [upgrade/vault]
     paths: [bundles/prefix/**, .github/workflows/testnet-prefix.yml]
   pull_request:
     paths: [bundles/prefix/**, .github/workflows/testnet-prefix.yml]
@@ -35,7 +35,7 @@ on:
 permissions: {}
 concurrency:
   group: testnet-prefix-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
