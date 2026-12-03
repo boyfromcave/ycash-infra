@@ -382,6 +382,8 @@ miners-test: ## offline: the miner entrypoint against a stand-in curl and stand-
 # --- the block explorer (explorer/: ycashd + PostgreSQL + Inzyght + a TLS-capable proxy; explorer/README.md) ---
 # Inzyght has no licence yet: its image is built locally and never pushed (images/inzyght/README.md).
 INZYGHT_COMMIT ?= 17f505f273c053247b59d20270e4d6a7b74994fb
+INZYGHT_REPO ?= https://github.com/miodragpop/inzyght
+INZYGHT_EDITS ?= 1
 # EXPLORER_ENV: the stack's settings and secrets (written on first explorer-up); another file runs a
 # second stack (its own EXPLORER_PROJECT, ports and volumes). EXPLORER_HOST_NODE=1: Inzyght reads a node
 # on the host instead of the node service (explorer/compose.host-node.yaml).
@@ -396,7 +398,7 @@ image-value-pools: ## the value-pools page of an explorer host (images/value-poo
 	s=$$(scripts/image-stamp.sh hash $(STAMP_value_pools)) && docker build --platform $(PLATFORM) --label $(STAMP_LABEL)=$$s -t $(REGISTRY)/value-pools:$(YINDEX_REV) -t $(REGISTRY)/value-pools:local images/value-pools
 
 image-inzyght: ## Inzyght from github.com/miodragpop/inzyght at INZYGHT_COMMIT, with the build's few anchored edits (images/inzyght/README.md; local only, never pushed)
-	s=$$(scripts/image-stamp.sh hash $(STAMP_inzyght)) && docker build --platform $(PLATFORM) --build-arg INZYGHT_COMMIT=$(INZYGHT_COMMIT) --label $(STAMP_LABEL)=$$s -t $(REGISTRY)/inzyght:$(shell echo $(INZYGHT_COMMIT) | cut -c1-12) -t $(REGISTRY)/inzyght:local images/inzyght
+	s=$$(scripts/image-stamp.sh hash $(STAMP_inzyght)) && docker build --platform $(PLATFORM) --build-arg INZYGHT_COMMIT=$(INZYGHT_COMMIT) --build-arg INZYGHT_REPO=$(INZYGHT_REPO) --build-arg INZYGHT_EDITS=$(INZYGHT_EDITS) --label $(STAMP_LABEL)=$$s -t $(REGISTRY)/inzyght:$(shell echo $(INZYGHT_COMMIT) | cut -c1-12) -t $(REGISTRY)/inzyght:local images/inzyght
 
 # the settings file as the recipes below source it (EXPLORER_ENV may be relative or absolute)
 EXPLORER_ENV_SH = $(abspath $(EXPLORER_ENV))

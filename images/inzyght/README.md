@@ -18,6 +18,19 @@ GitHub repository to clone, for a fork. The explorer host builds this directory 
 seeds module's own revision, with both arguments from its config
 ([`infra/testnet-seeds/README.md`](../../infra/testnet-seeds/README.md), "The explorer").
 
+## The fork
+
+The Ycash developers' fork, [`boyfromcave/inzyght`](https://github.com/boyfromcave/inzyght) (branch
+`upgrade/yugen`; **private** until Inzyght has a licence), carries the edits below in its history and
+adds the Yugen views (Yugen as a first-class pool: bundles, leaves, deposits, withdrawals,
+post-quantum and Yugen addresses; workspace `wt/beta6-list.md` item 4). Build it with
+`INZYGHT_REPO=https://github.com/boyfromcave/inzyght INZYGHT_COMMIT=<sha> INZYGHT_EDITS=0`; the edit
+step then writes `none` to `/opt/inzyght/EDITS`. The fork's own workflow (`inzyght-image.yml` in the fork) builds
+this Dockerfile, at a pinned commit of this repository, with its job token as the BuildKit secret
+`inzyght_token`, and pushes a **private** image to `ghcr.io/boyfromcave/inzyght` (lead architect,
+2026-12-03). A host runs it by digest (`explorer.image`); the deploy (ycash-ops) logs the host's
+Docker in to ghcr.io with a `read:packages` token before the pull. No host clones or builds it.
+
 ## How it is built
 
 - The build stage clones `INZYGHT_REPO` (`https://github.com/miodragpop/inzyght`) at `INZYGHT_COMMIT` (a full SHA,
