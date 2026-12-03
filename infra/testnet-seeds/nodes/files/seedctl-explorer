@@ -275,11 +275,13 @@ explorer_private_pull() { # net file
   tok=$(ssm_secure_parameter "$(cfg "$f" .explorer.image_auth.parameter)") || {
     explorer_build_failed "$net" "the registry token could not be read from SSM Parameter Store (explorer.image_auth.parameter; the instance role, the parameter)"; return 1; }
   dc=$(mktemp -d) || return 1
-  printf '%s' "$tok" | DOCKER_CONFIG=$dc docker login ghcr.io -u "$(cfg "$f" .explorer.image_auth.user)" --password-stdin >/dev/null 2>&1 || rc=1
+  # a subshell whose EXIT trap logs out and deletes the throwaway config however it ends
+  (
+    trap 'DOCKER_CONFIG=$dc docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf "$dc"' EXIT
+    printf '%s' "$tok" | DOCKER_CONFIG=$dc docker login ghcr.io -u "$(cfg "$f" .explorer.image_auth.user)" --password-stdin >/dev/null 2>&1 || exit 1
+    retry env DOCKER_CONFIG="$dc" docker pull -q "$img" >/dev/null || exit 2
+  ) || rc=$?
   tok=""
-  if [ "$rc" = 0 ]; then retry env DOCKER_CONFIG="$dc" docker pull -q "$img" >/dev/null || rc=2; fi
-  DOCKER_CONFIG=$dc docker logout ghcr.io >/dev/null 2>&1 || true
-  rm -rf "$dc"
   case $rc in
     0) rm -f "$E/build-failed"; log "$net: pulled the private Inzyght image $img" ;;
     1) explorer_build_failed "$net" "docker login ghcr.io was refused (the token in explorer.image_auth.parameter)"; return 1 ;;
