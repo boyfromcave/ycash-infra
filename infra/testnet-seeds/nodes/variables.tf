@@ -107,7 +107,7 @@ variable "networks" {
     explorer/compose.yaml. It needs `insight = true`; `zmq` defaults to 28332 for it. `hostname` is the
     public name the proxy obtains a Let's Encrypt certificate for (its A record must point at the
     host's address; the optional certificate contact is var.explorer_acme_email); `tls` (default
-    true; false = plain HTTP on port 80, for a test without a name). The Inzyght image is either `image` (a published image by digest) or `build` = { repo,
+    true; false = plain HTTP on port 80, for a test without a name). The Inzyght image is either `image` (a published image by digest; with `image_auth` = { parameter, user } a private ghcr.io image the host pulls with a token it reads from that SSM SecureString through its instance role, logged in for that pull only) or `build` = { repo,
     commit, jobs }: the host builds images/inzyght/Dockerfile itself (from this module's revision,
     delivered by the deploy workflow) against that repository at that full commit, and runs the
     locally built tag; this is the mode while Inzyght has no licence (no published image).
@@ -282,10 +282,13 @@ variable "networks" {
     insight = optional(bool, false)
     zmq     = optional(number)
     explorer = optional(object({
-      hostname       = string
-      tls            = optional(bool, true)
-      image          = optional(string)
-      build          = optional(object({ repo = string, commit = string, jobs = optional(number, 2) }))
+      hostname = string
+      tls      = optional(bool, true)
+      image    = optional(string)
+      build    = optional(object({ repo = string, commit = string, jobs = optional(number, 2) }))
+      # a private ghcr.io image: the host reads a read:packages token from this SSM Parameter Store
+      # SecureString (its instance role) at each pull, logs in for that pull only and logs out
+      image_auth     = optional(object({ parameter = string, user = string }))
       postgres_image = string
       proxy_image    = string
       threads        = optional(number, 4)
@@ -527,6 +530,14 @@ variable "networks" {
       n.explorer.build.jobs >= 1 && n.explorer.build.jobs <= 16 && floor(n.explorer.build.jobs) == n.explorer.build.jobs
     )])
     error_message = "networks: explorer.build: repo https://github.com/<owner>/<repo>, commit a full 40-hex SHA, jobs a whole number from 1 to 16."
+  }
+  validation {
+    condition = alltrue([for k, n in var.networks : try(n.explorer.image_auth, null) == null ? true : (
+      n.explorer.image != null && startswith(coalesce(n.explorer.image, "-"), "ghcr.io/") &&
+      can(regex("^(/[A-Za-z0-9_.-]+){1,8}$", n.explorer.image_auth.parameter)) &&
+      can(regex("^[A-Za-z0-9-]{1,39}$", n.explorer.image_auth.user))
+    )])
+    error_message = "networks: explorer.image_auth needs explorer.image on ghcr.io; parameter an SSM parameter name /a/b (at most 8 levels of A-Z a-z 0-9 _ . -), user a GitHub user name."
   }
   validation {
     condition     = length([for k, n in var.networks : k if n.enabled && n.explorer != null]) <= 1
