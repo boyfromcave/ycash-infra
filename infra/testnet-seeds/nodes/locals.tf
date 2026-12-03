@@ -205,11 +205,11 @@ locals {
       faucet_mem_limit_mb      = n.x402.faucet_mem_limit_mb
       shielded                 = n.x402.shielded
     } },
-    # A wallet node's bundlers (seedctl writes yugenbundler= into ycash.conf with the credential).
+    # A wallet node's bundlers (seedctl writes yugenbundler= into ycash.conf): their open wallet
+    # routes, no credential (yugen-bundler docs/open-wallet-route.md).
     n.yugen_client == null ? {} : { yugen_client = {
       bundlers    = n.yugen_client.bundlers
       wait_blocks = n.yugen_client.wait_blocks
-      auth        = var.yugen_bundler_auth
     } },
     # The Yugen node and its service, a bundler or a mailbox host (files/seedctl-yugen).
     n.yugen == null ? {} : { yugen = {

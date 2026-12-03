@@ -360,9 +360,8 @@ variable "networks" {
       }))
     }))
     # A wallet node that sends Yugen through a bundler first (ycashd -yugenbundler, beta6): the
-    # bundlers' public https URLs, without credentials; seedctl adds var.yugen_bundler_auth to each
-    # (the URL's user part, HTTP basic) and writes the lines into ycash.conf, root only, never on a
-    # command line. wait_blocks is -yugenbundlerwait (the wallet's leaf fallback after that many
+    # bundlers' open wallet routes (https://<bundler>/wallet: yugen.bundler.wallet, no credential);
+    # seedctl writes the lines into ycash.conf. wait_blocks is -yugenbundlerwait (the wallet's leaf fallback after that many
     # blocks). Only on a node with a wallet.
     yugen_client = optional(object({
       bundlers    = list(string)
@@ -602,12 +601,12 @@ variable "networks" {
   validation {
     condition = alltrue([for k, n in var.networks : n.yugen_client == null ? true : (
       length(n.yugen_client.bundlers) >= 1 && length(n.yugen_client.bundlers) <= 4 &&
-      alltrue([for u in n.yugen_client.bundlers : can(regex("^https://[a-z0-9.-]+(:[0-9]{1,5})?/?$", u))]) &&
+      alltrue([for u in n.yugen_client.bundlers : can(regex("^https://[a-z0-9.-]+(:[0-9]{1,5})?(/wallet)?/?$", u))]) &&
       n.yugen_client.wait_blocks >= 1 && n.yugen_client.wait_blocks <= 1000 && floor(n.yugen_client.wait_blocks) == n.yugen_client.wait_blocks &&
       n.pool == null && n.explorer == null && n.lightwallet == null && try(n.yugen.host, null) == null &&
       (try(n.yugen.bundler, null) == null || n.rpc_serve != null) && !strcontains(n.extra_args, "-disablewallet")
     )])
-    error_message = "networks: yugen_client: 1-4 bundler URLs https://host[:port][/] without credentials; wait_blocks 1-1000, whole; only on a node with a wallet (no pool, explorer, lightwallet, Yugen host, wallet-less bundler node or -disablewallet)."
+    error_message = "networks: yugen_client: 1-4 bundler URLs https://host[:port][/wallet] without credentials; wait_blocks 1-1000, whole; only on a node with a wallet (no pool, explorer, lightwallet, Yugen host, wallet-less bundler node or -disablewallet)."
   }
 
   validation {

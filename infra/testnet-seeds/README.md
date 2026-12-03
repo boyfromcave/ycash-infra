@@ -1067,20 +1067,15 @@ network's `yugen` does three things on its host (files/seedctl-yugen):
 
 **Wallets that send Yugen through a bundler (`yugen_client`, beta6).** A network whose node keeps a
 wallet (a plain seed, an x402 or faucet host, a shared bundler node) can set
-`yugen_client = { bundlers = ["https://<bundler hostname>"], wait_blocks = 8 }`: ycashd (beta6,
-ycash6 `doc/yugen-bundler-first.md`) then hands every Yugen transfer and deposit its wallet makes to
-the first bundler that takes it, and broadcasts the leaf only as the stated fallback (no bundler
-reachable, or not mined within `wait_blocks`). The URLs are written without credentials; seedctl adds
-`var.yugen_bundler_auth` as each URL's user part (the bundler's `--auth`, HTTP basic) and writes
-`yugenbundler=` and `yugenbundlerwait=` into the node's `ycash.conf` through `NET/rpcauth.env` (root
-only), never on a command line. A wallet-less node (pool, explorer, lightwallet, Yugen host,
-`-disablewallet`) is refused. An older ycashd ignores both lines (leaves only): set it with a
-beta6 image.
-
-Today every bundler method sits behind the one `--auth` credential, `submittransfer` included, so a
-wallet outside these hosts (a user's YecWallet or YEW) needs that credential in its URL. A public
-wallet route without the prover credential needs a bundler change (wallet methods served without
-auth, or a second credential); until then the credential is shared with testnet wallets by hand.
+`yugen_client = { bundlers = ["https://<bundler hostname>/wallet"], wait_blocks = 8 }`: ycashd
+(beta6, ycash6 `doc/yugen-bundler-first.md`) then hands every Yugen transfer and deposit its wallet
+makes to the first bundler that takes it, and broadcasts the leaf only as the stated fallback (no
+bundler reachable or all over their limits, or not mined within `wait_blocks`). The URLs are the
+bundlers' open wallet routes (`yugen.bundler.wallet`, above): no credential, so seedctl writes
+`yugenbundler=` and `yugenbundlerwait=` into the node's `ycash.conf` as they are (through
+`NET/rpcauth.env`), and any wallet outside these hosts (a user's YecWallet or YEW) uses the same URL.
+A wallet-less node (pool, explorer, lightwallet, Yugen host, `-disablewallet`) is refused. An older
+ycashd ignores both lines (leaves only): set it with a beta6 image.
 
 A bundler or a host is published by a TLS proxy (Caddy, `proxy_image`) at its `hostname` (an A
 record for the host's address, made by hand; Let's Encrypt over HTTP-01, so ports 443 and 80 to

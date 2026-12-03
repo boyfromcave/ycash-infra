@@ -82,9 +82,8 @@ check_config() { # file name
     and (.dnsseed | type == "boolean")
     and (.yugen_client == null or (
       (.yugen_client.bundlers | length >= 1 and length <= 4)
-      and (.yugen_client.bundlers | all(test("^https://[a-z0-9.-]+(:[0-9]{1,5})?/?$")))
-      and (.yugen_client.wait_blocks | type == "number")
-      and ((.yugen_client.auth // "") | test("^([A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128})?$"))))
+      and (.yugen_client.bundlers | all(test("^https://[a-z0-9.-]+(:[0-9]{1,5})?(/wallet)?/?$")))
+      and (.yugen_client.wait_blocks | type == "number")))
     and (.peers | all(test("^[0-9.]+:[0-9]+$")))
     and (.prefix == null or (
       (.prefix.base_url | test("^https://[A-Za-z0-9._~/%-]+$"))
@@ -307,12 +306,10 @@ rpcauth_env() { # net file
     lines="$lines${lines:+$'\n'}rpcauth=$user:$salt\$$mac"
     log "$net: RPC client $name ($user)"
   done < <(jq -r '(.rpc_serve.clients // [])[] | [.name, .user, .password] | @tsv' "$f")
-  # a wallet that sends Yugen through bundlers (yugen_client): ycashd -yugenbundler, the credential
-  # in each URL's user part (HTTP basic), here and never on a command line
+  # a wallet that sends Yugen through bundlers (yugen_client): ycashd -yugenbundler, the bundlers'
+  # open wallet routes (no credential)
   if yc_of "$f"; then
-    lines="$lines${lines:+$'\n'}$(jq -r '.yugen_client as $c | ($c.auth // "") as $a
-      | "yugenbundler=" + ([$c.bundlers[] | if $a == "" then . else sub("^https://"; "https://" + $a + "@") end] | join(","))
-      + "\nyugenbundlerwait=\($c.wait_blocks)"' "$f")"
+    lines="$lines${lines:+$'\n'}$(jq -r '.yugen_client | "yugenbundler=" + (.bundlers | join(",")) + "\nyugenbundlerwait=\(.wait_blocks)"' "$f")"
     log "$net: Yugen bundlers $(cfg "$f" '.yugen_client.bundlers | join(",")')"
   fi
   (umask 077; printf "YCASHD_CONF_EXTRA='%s'\n" "$lines" > "$D/$net/rpcauth.env.new")
