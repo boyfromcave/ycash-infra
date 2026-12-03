@@ -493,6 +493,7 @@ PIMG=ghcr.io/example/inzyght@sha256:55555555555555555555555555555555555555555555
 PRIV=$(echo "$EXPL" | base64 -d | jq -c --arg i "$PIMG" '.explorer.build = null | .explorer.image = $i | .explorer.image_auth = {parameter: "/ycash/test/ghcr", user: "example"}' | b64)
 : > "$FAKE_IMAGES"; : > "$LOG"
 "$SEEDCTL" apply yb-fast "$PRIV" 2>"$T/err" || { cat "$T/err"; fail "apply with a private image"; }
+"$SEEDCTL" prefix-check 2>/dev/null   # the import after the reset done: Inzyght is rendered
 grep -qF "$PIMG" "$FAKE_IMAGES" && grep -q 'container_name: inzyght-yb-fast' "$c" && grep -q 'docker compose .* pull -q ycashd postgres proxy' "$LOG" || fail "the private image pulled by seedctl, never by compose"
 grep -q '^login config=/' "$LOG" && grep -q '^logout config=/' "$LOG" && ! grep -q 'config=default' "$LOG" && grep -qx ghp_faketoken "$LOG.login" || fail "login and logout in a throwaway DOCKER_CONFIG, the token on stdin"
 grep -q '"Name":"/ycash/test/ghcr","WithDecryption":true' "$LOG" && grep -q 'aws:amz:xx-test-1:ssm' "$LOG" && grep -q 'AKFAKE:SKFAKE' "$LOG.ssmin" && ! grep -q -e ghp_faketoken -e SKFAKE "$LOG" && ! grep -rq ghp_faketoken "$O/net/yb-fast" "$D/yb-fast" || fail "the token and the role keys never on a command line, in a log or a file"
@@ -500,14 +501,17 @@ grep -q '"Name":"/ycash/test/ghcr","WithDecryption":true' "$LOG" && grep -q 'aws
 ok "a private Inzyght image: token from SSM via the instance role, a login for the pull only, logged out and deleted"
 : > "$FAKE_IMAGES"; : > "$LOG"
 if FAKE_IMDS_DOWN=1 "$SEEDCTL" apply yb-fast "$PRIV" 2>"$T/err"; then fail "apply succeeded without the private image"; fi
+FAKE_IMDS_DOWN=1 "$SEEDCTL" prefix-check 2>/dev/null || true
 grep -q 'registry token could not be read' "$T/err" && grep -q 'container_name: ycashd-yb-fast' "$c" && grep -q 'container_name: proxy-yb-fast' "$c" && ! grep -q 'container_name: inzyght-yb-fast' "$c" || fail "no token: node, PostgreSQL and proxy up, Inzyght left out: $(cat "$T/err")"
 : > "$LOG"
 if FAKE_LOGIN_FAIL=1 "$SEEDCTL" apply yb-fast "$PRIV" 2>"$T/err"; then fail "apply succeeded with a refused login"; fi
+FAKE_LOGIN_FAIL=1 "$SEEDCTL" prefix-check 2>/dev/null || true
 grep -q 'docker login ghcr.io was refused' "$T/err" && grep -q '^logout config=/' "$LOG" && ! grep -q 'container_name: inzyght-yb-fast' "$c" || fail "a refused login: logged out, Inzyght left out"
 rm -rf "$O/net"; : > "$FAKE_IMAGES"; : > "$LOG"
 FAKE_ABSENT=proxy-yb-fast "$SEEDCTL" boot 2>/dev/null
 grep -qF "$PIMG" "$FAKE_IMAGES" && grep -q 'container_name: inzyght-yb-fast' "$c" && [ "$(grep -c '^up ycash-yb-fast$' "$LOG")" = 2 ] || fail "boot on a new instance: the node first, then the private pull and Inzyght"
-"$SEEDCTL" reset yb-fast "$PRIV" 2>/dev/null && grep -q 'container_name: inzyght-yb-fast' "$c" || fail "reset with a private image"
+: > "$FAKE_IMAGES"
+"$SEEDCTL" reset yb-fast "$PRIV" 2>/dev/null && "$SEEDCTL" prefix-check 2>/dev/null && grep -qF "$PIMG" "$FAKE_IMAGES" && grep -q 'container_name: inzyght-yb-fast' "$c" || fail "reset with a private image"
 BADP=$(echo "$PRIV" | base64 -d | jq -c '.explorer.image_auth.parameter = "no-slash"' | b64)
 if "$SEEDCTL" apply yb-fast "$BADP" 2>/dev/null; then fail "accepted a parameter name without a slash"; fi
 ok "a private image that cannot be read or logged in for: the rest runs, Inzyght out; boot and reset pull it again"
