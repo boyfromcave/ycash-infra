@@ -16,6 +16,7 @@ on:
   push:
     branches: ['upgrade/vault']
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
   schedule:
     - cron: '41 4 * * 1'
   workflow_dispatch:

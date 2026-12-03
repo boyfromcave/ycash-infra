@@ -46,7 +46,7 @@ on:
         type: string
         default: 'c0130e4fbbecae75f325c68c3d331801f46a0f11'
   push:
-    branches: [upgrade/vault, 'claude/**']
+    branches: [upgrade/vault]
     paths:
       - .github/workflows/testnet-prefix-import.yml
       - bundles/prefix/import/**
@@ -56,6 +56,10 @@ on:
       - bundles/prefix/import/**
 
 permissions: {}
+concurrency:
+  # a PR's newer push cancels its older run; every other run finishes
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The node commits imported after a workflow_run: the beta4 consensus merges (ycash6 #145,
