@@ -50,11 +50,17 @@ RUN apt-get update \
       libssl-dev libpq-dev zlib1g-dev uuid-dev libjsoncpp-dev libc-ares-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-RUN echo "$INZYGHT_COMMIT" | grep -qxE '[0-9a-f]{40}' || { echo "INZYGHT_COMMIT must be a full 40-hex SHA" >&2; exit 1; } \
+# A private INZYGHT_REPO (the fork's own image workflow): the optional BuildKit secret
+# `inzyght_token` (a read-only token) authenticates the clone; it is never written to a layer.
+RUN --mount=type=secret,id=inzyght_token,required=false \
+    echo "$INZYGHT_COMMIT" | grep -qxE '[0-9a-f]{40}' || { echo "INZYGHT_COMMIT must be a full 40-hex SHA" >&2; exit 1; } \
  && echo "$INZYGHT_REPO" | grep -qxE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' || { echo "INZYGHT_REPO must be https://github.com/<owner>/<repo>" >&2; exit 1; } \
  && git init -q . \
  && git remote add origin "$INZYGHT_REPO" \
- && git fetch -q --depth 1 origin "$INZYGHT_COMMIT" \
+ && if [ -s /run/secrets/inzyght_token ]; then \
+      auth=$(printf 'x-access-token:%s' "$(cat /run/secrets/inzyght_token)" | base64 -w0); \
+      git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 origin "$INZYGHT_COMMIT"; \
+    else git fetch -q --depth 1 origin "$INZYGHT_COMMIT"; fi \
  && git checkout -q FETCH_HEAD \
  && test "$(git rev-parse HEAD)" = "$INZYGHT_COMMIT"
 # The edits (images/inzyght/README.md, "What the build changes"): edit FILE ANCHOR REPLACEMENT, plain

@@ -25,9 +25,11 @@ The Ycash developers' fork, [`boyfromcave/inzyght`](https://github.com/boyfromca
 adds the Yugen views (Yugen as a first-class pool: bundles, leaves, deposits, withdrawals,
 post-quantum and Yugen addresses; workspace `wt/beta6-list.md` item 4). Build it with
 `INZYGHT_REPO=https://github.com/boyfromcave/inzyght INZYGHT_COMMIT=<sha> INZYGHT_EDITS=0`; the edit
-step then writes `none` to `/opt/inzyght/EDITS`. While the fork is private, the clone in the build
-stage needs a credential the explorer host does not have: build from a public mirror or a local
-checkout until the lead architect decides.
+step then writes `none` to `/opt/inzyght/EDITS`. The fork's own workflow (`inzyght-image.yml` in the fork) builds
+this Dockerfile, at a pinned commit of this repository, with its job token as the BuildKit secret
+`inzyght_token`, and pushes a **private** image to `ghcr.io/boyfromcave/inzyght` (lead architect,
+2026-12-03). A host runs it by digest (`explorer.image`); the deploy (ycash-ops) logs the host's
+Docker in to ghcr.io with a `read:packages` token before the pull. No host clones or builds it.
 
 ## How it is built
 
