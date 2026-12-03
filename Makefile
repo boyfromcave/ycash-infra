@@ -252,6 +252,7 @@ seeds-validate: ## offline: terraform fmt/validate for infra/testnet-seeds (ips,
 	terraform -chdir=infra/testnet-seeds/nodes test
 	shellcheck infra/testnet-seeds/nodes/files/*.sh infra/testnet-seeds/nodes/files/seedctl infra/testnet-seeds/nodes/files/seedctl-explorer infra/testnet-seeds/nodes/files/seedctl-lightwallet infra/testnet-seeds/nodes/files/seedctl-x402 infra/testnet-seeds/nodes/files/seedctl-quote infra/testnet-seeds/nodes/files/seedctl-attest infra/testnet-seeds/nodes/files/seedctl-yugen infra/testnet-seeds/nodes/tests/*.sh
 	infra/testnet-seeds/nodes/tests/seedctl.sh
+	infra/testnet-seeds/nodes/tests/seedctl-yugen.sh
 
 harvest-validate: ## offline: terraform fmt/validate/test for infra/mainnet-harvest (mocked AWS), shellcheck and the boot script's offline test; no credentials, no plan
 	terraform fmt -check -recursive infra/mainnet-harvest
