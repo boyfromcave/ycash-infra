@@ -359,6 +359,14 @@ variable "networks" {
         note_wait_ms    = optional(number, 30000)
       }))
     }))
+    # A wallet node that sends Yugen through a bundler first (ycashd -yugenbundler, beta6): the
+    # bundlers' open wallet routes (https://<bundler>/wallet: yugen.bundler.wallet, no credential);
+    # seedctl writes the lines into ycash.conf. wait_blocks is -yugenbundlerwait (the wallet's leaf fallback after that many
+    # blocks). Only on a node with a wallet.
+    yugen_client = optional(object({
+      bundlers    = list(string)
+      wait_blocks = optional(number, 8)
+    }))
     yugen = optional(object({
       tools_image = string
       bplan = object({
@@ -604,6 +612,17 @@ variable "networks" {
     )])
     error_message = "networks: a yugen on a testnet profile only, never beside a pool, attestors, an explorer, a lightwallet or an x402 (their nodes do not mount the verifier yet); tools_image pinned by digest; bplan.base_url https://.../ (ending in /), bplan.sums_sha256 64 lowercase hex; a bundler or a host (never both) needs proxy_image pinned by digest and no explorer, lightwallet or x402 on the network."
   }
+  validation {
+    condition = alltrue([for k, n in var.networks : n.yugen_client == null ? true : (
+      length(n.yugen_client.bundlers) >= 1 && length(n.yugen_client.bundlers) <= 4 &&
+      alltrue([for u in n.yugen_client.bundlers : can(regex("^https://[a-z0-9.-]+(:[0-9]{1,5})?(/wallet)?/?$", u))]) &&
+      n.yugen_client.wait_blocks >= 1 && n.yugen_client.wait_blocks <= 1000 && floor(n.yugen_client.wait_blocks) == n.yugen_client.wait_blocks &&
+      n.pool == null && n.explorer == null && n.lightwallet == null && try(n.yugen.host, null) == null &&
+      (try(n.yugen.bundler, null) == null || n.rpc_serve != null) && !strcontains(n.extra_args, "-disablewallet")
+    )])
+    error_message = "networks: yugen_client: 1-4 bundler URLs https://host[:port][/wallet] without credentials; wait_blocks 1-1000, whole; only on a node with a wallet (no pool, explorer, lightwallet, Yugen host, wallet-less bundler node or -disablewallet)."
+  }
+
   validation {
     condition = alltrue([for k, n in var.networks : try(n.yugen.bundler, null) == null ? true : (
       can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", n.yugen.bundler.hostname)) &&
