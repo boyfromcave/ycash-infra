@@ -9,9 +9,9 @@
 #
 # AGENTS.md rule 5: the image is built from a workspace node tree (ycash6 or ycash-dd) at a pinned
 # commit, with that tree's own contrib/docker/ycashd/Dockerfile; no node source is copied here.
-# The commit must be on the tree's upgrade/vault or upgrade/yugen, or be the commit of a v6.23.x
+# The commit must be on the tree's upgrade/vault or upgrade/yugen, or be the commit of a v6.23.x or v6.24.x
 # tag (checked through the GitHub API before the build). A Yugen-line commit (upgrade/yugen or a
-# v6.23.x tag) is tagged <line>-yugen-<sha12>: its Dockerfile also builds the four Yugen helpers
+# v6.23.x or v6.24.x tag) is tagged <line>-yugen-<sha12>: its Dockerfile also builds the four Yugen helpers
 # (yugen-leafverify, b2verify, yugen-sendbuild, yewd-yugen) next to ycashd and adds System B's
 # verifying plan (about 6.9 GB, checked against the tree's contrib/yugen-bplan/SHA256SUMS), so the
 # image is about 7 GB larger and a node with a Yugen height starts without further options.
@@ -20,7 +20,7 @@
 # a 4-core runner; under QEMU emulation an arm64 build would not fit the 6 h job limit. An arm64
 # seed (t4g) needs a native arm64 runner and a second job; not done.
 #
-# With the `release` input (a v6.23.x tag of ycash6) nothing is compiled: the job downloads that
+# With the `release` input (a v6.23.x or v6.24.x tag of ycash6) nothing is compiled: the job downloads that
 # release's signed linux x86_64 package, checks it as the release notes say (SHA256SUMS, its minisign
 # signature by the release key, the package's build provenance from yellowback-release.yml at the
 # tag), and builds images/ycashd/Dockerfile.release, whose runtime stage is the tree's own, over
@@ -41,11 +41,11 @@ on:
         options: [ycash6, ycash-dd]
         default: ycash6
       ref:
-        description: full 40-hex commit SHA on that repository's upgrade/vault or upgrade/yugen (or a v6.23.x tag's commit); empty with release
+        description: full 40-hex commit SHA on that repository's upgrade/vault or upgrade/yugen (or a v6.23.x or v6.24.x tag's commit); empty with release
         type: string
         required: false
       release:
-        description: a ycash6 v6.23.x release tag (e.g. v6.23.0-beta5) to package instead of compiling; empty to build from ref
+        description: a ycash6 v6.23.x or v6.24.x release tag (e.g. v6.23.0-beta5) to package instead of compiling; empty to build from ref
         type: string
         required: false
 permissions: {}
@@ -68,7 +68,7 @@ jobs:
       RELEASE: ${{ inputs.release }}
       REPO_OWNER: ${{ github.repository_owner }}
     steps:
-      - name: check the inputs and that the commit is on upgrade/vault, upgrade/yugen or a v6.23.x tag
+      - name: check the inputs and that the commit is on upgrade/vault, upgrade/yugen or a v6.23.x or v6.24.x tag
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,18 +79,19 @@ jobs:
           owner=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
           if [ -n "$RELEASE" ]; then
             [ "$LINE" = ycash6 ] || { echo "release: only ycash6 publishes release packages" >&2; exit 1; }
-            echo "$RELEASE" | grep -qxE 'v6\.23\.[0-9]+(-beta[0-9]+|-rc[0-9]+)?' || { echo "release must be a v6.23.x tag" >&2; exit 1; }
+            echo "$RELEASE" | grep -qxE 'v6\.2[34]\.[0-9]+(-beta[0-9]+|-rc[0-9]+)?' || { echo "release must be a v6.23.x or v6.24.x tag" >&2; exit 1; }
             o=$(gh api "repos/$owner/$LINE/git/ref/tags/$RELEASE" --jq '.object.type + " " + .object.sha')
             sha=${o#* }; [ "${o%% *}" = tag ] && sha=$(gh api "repos/$owner/$LINE/git/tags/$sha" --jq .object.sha)
             [ -z "$REF" ] || [ "$REF" = "$sha" ] || { echo "ref $REF is not $RELEASE's commit $sha" >&2; exit 1; }
             REF=$sha
           fi
           # REF must be on $LINE's upgrade/vault or upgrade/yugen (compare REF...<branch>: "identical"
-          # or "ahead" means REF is an ancestor of the branch), or be the commit of a v6.23.x tag.
+          # or "ahead" means REF is an ancestor of the branch), or be the commit of a v6.23.x or v6.24.x tag.
           on_branch() { s=$(gh api "repos/$1/compare/$REF...$2" --jq .status 2>/dev/null) || return 1; [ "$s" = identical ] || [ "$s" = ahead ]; }
           on_tag() {
-            gh api "repos/$1/git/matching-refs/tags/v6.23." --jq '.[] | .object.type + " " + .object.sha + " " + .ref' |
+            gh api "repos/$1/git/matching-refs/tags/v6.2" --jq '.[] | .object.type + " " + .object.sha + " " + .ref' |
               while read -r type sha ref; do
+                case "$ref" in refs/tags/v6.23.*|refs/tags/v6.24.*) ;; *) continue ;; esac
                 [ "$type" = tag ] && sha=$(gh api "repos/$1/git/tags/$sha" --jq .object.sha)
                 [ "$sha" = "$REF" ] && { echo "${ref#refs/tags/}"; break; }
               done
@@ -98,10 +99,10 @@ jobs:
           via=
           for b in upgrade/vault upgrade/yugen; do on_branch "$owner/$LINE" "$b" && { via=$b; break; }; done
           [ -n "$via" ] || via=$(on_tag "$owner/$LINE") || true
-          [ -n "$via" ] || { echo "$REF is not on $owner/$LINE upgrade/vault or upgrade/yugen, nor a v6.23.x tag" >&2; exit 1; }
+          [ -n "$via" ] || { echo "$REF is not on $owner/$LINE upgrade/vault or upgrade/yugen, nor a v6.23.x or v6.24.x tag" >&2; exit 1; }
           echo "accepted: $REF via $via${RELEASE:+ (release package $RELEASE)}"
           # The Yugen line's images say so in the tag: they carry the Yugen helpers and System B's plan.
-          flavour=$LINE; case "$via" in upgrade/yugen|v6.23.*) flavour=$LINE-yugen ;; esac
+          flavour=$LINE; case "$via" in upgrade/yugen|v6.23.*|v6.24.*) flavour=$LINE-yugen ;; esac
           {
             echo "image=ghcr.io/$owner/ycashd"
             if [ -n "$RELEASE" ]; then
