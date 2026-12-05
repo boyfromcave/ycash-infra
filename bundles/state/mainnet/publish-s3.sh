@@ -3,8 +3,8 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://www.opensource.org/licenses/mit-license.php .
 #
-# In plain words: copies one finished, verified mainnet snapshot (a `ycash-state/2`, `ycash-state/3` or
-# `kogany-state/1`/`2` bundle directory) to the object store the snapshotter and the restore read, once. It
+# In plain words: copies one finished, verified mainnet or fast-testnet snapshot (a `ycash-state/2`,
+# `ycash-state/3` or `kogany-state/1`/`2` bundle directory) to the object store the snapshotter and the restore read, once. It
 # refuses to overwrite a published height, uploads the tarball (a `ycash-state/3` bundle: its parts, in
 # order) first and the manifest and its sums last (a reader never sees a manifest that names a file not
 # yet there), and moves `latest/manifest.json` only forward. It refuses any object over 49 GiB (the CDN
@@ -24,6 +24,7 @@
 #                    <prefix>/kogany-<network>/<H>/<file>  and <prefix>/kogany-<network>/latest-<state_format>/manifest.json
 #   kogany-state/2 pruned:
 #                    <prefix>/kogany-<network>-pruned/<H>/<file>  and  .../kogany-<network>-pruned/latest-<state_format>/manifest.json
+#   <network> is the manifest's: main, or testnet-yb-fast (testnet-yb-fast-insight/, kogany-testnet-yb-fast/).
 # The same <prefix>/<network>/<H>/ layout as the testnet snapshotter (bundles/state/FORMAT.md
 # "Where it is published", charts/ycash-testnet/files/snapshot.sh publish-s3).
 # Env:    AWS_REGION and credentials as the AWS CLI reads them; AWS=<cli> (default aws); DRY=1 prints the
@@ -70,7 +71,7 @@ case "$format" in
       *) root="$BASE/kogany-$network" ;;
     esac
     latest="$root/latest-$(field state_format)/manifest.json" ;;
-  *) echo "$DIR: format $format is not a mainnet snapshot (ycash-state/2, ycash-state/3, kogany-state/1, kogany-state/2)" >&2; exit 2 ;;
+  *) echo "$DIR: format $format is not a snapshot this script publishes (ycash-state/2, ycash-state/3, kogany-state/1, kogany-state/2)" >&2; exit 2 ;;
 esac
 dest="$root/$height"
 dry() { [ "${DRY:-0}" = 1 ]; }

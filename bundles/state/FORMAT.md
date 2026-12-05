@@ -295,7 +295,11 @@ any format, and none may exceed `part_bytes` in v3. `verify.py` and `mainnet/pub
 one, so the CDN limit is a checked rule.
 
 **Where it is published.** As v2 (`<base>/main/<H>/`, `<base>/main-insight/<H>/`, each with
-`latest/manifest.json`). Part names are relative to `<base>/<root>/<H>/` and never resolved against
+`latest/manifest.json`). The fast testnet's bundles use the same rule with their network's name
+(`<base>/testnet-yb-fast/<H>/`, `<base>/testnet-yb-fast-insight/<H>/`): `network` is
+`testnet-yb-fast`, `profile` is `fast`, the entries sit under `testnet-yb-fast/`, and `pins` names every
+ycash6 pin of that network at or below H (`verify.py` `FAST_PINS`: the genesis, the profile's
+checkpoints and the prefix's last block, 510,247). Part names are relative to `<base>/<root>/<H>/` and never resolved against
 `latest/`: a reader takes `height` from `latest/manifest.json` and fetches everything from `<H>/`.
 `publish-s3.sh` uploads the parts first, in order, each with its SHA-256 in the object metadata, checks
 every part's size and hash by `head-object`, and only then uploads `manifest.json` and `SHA256SUMS`, so
@@ -417,3 +421,9 @@ Everything in v1's "Contract" applies, except what follows.
   An archive bundle restores into either mode (a pruned node prunes it as it commits).
 - **v1 bundles** stay valid: `kogany-state/1` bundles were all written by archive nodes and carry
   neither field (`verify.py` refuses a v1 manifest that carries one).
+- **The fast testnet.** `network` may also be `testnet-yb-fast`, kogany's network `"Testnet"` (its
+  README, "Ports"). Zakura keeps that network's files under `state/v<major>/testnet/` and
+  `non_finalized_state/testnet/`, so the entries sit there instead of under `mainnet/`; the tarball is
+  `kogany-testnet-yb-fast-<H>-state-<state_format>.tar.gz`, published at
+  `<base>/kogany-testnet-yb-fast/<H>/` and `<base>/kogany-testnet-yb-fast/latest-<state_format>/manifest.json`.
+  Everything else is as above.

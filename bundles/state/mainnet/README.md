@@ -300,3 +300,46 @@ parts and the tree hash matched the manifest, and the offline node agreed with e
 and the 20 pins at 3,105,000.
 
 The full values are in `records/3105000/`. No kogany bundle was taken at this height.
+
+## The fast testnet (`--network testnet-yb-fast`)
+
+The same tools pack the fast testnet (testnet-yb-fast). Two things differ from mainnet: ycashd keeps
+the network's files in its own subdirectory (`<datadir>/testnet-yb-fast/`), and Yugen is active there
+from block 513,488, so the offline statement node, like every fastnet ycashd, needs System B's verifier
+(ycash6 `src/init.cpp`: it refuses to start without `-yugenb2verify` and `-yugenbplan` on a network
+with a Yugen height). The manifest says `network: "testnet-yb-fast"`, `profile: "fast"`, and its `pins`
+are the fast network's (`verify.py` `FAST_PINS`).
+
+Why the fast testnet gets indexed snapshots: a ycashd that syncs it from genesis checks every Yugen
+bundle's System B proof again (ycash6 v6.24.0-beta6 `src/main.cpp` `ConnectBlock` calls
+`yugen::ConnectBlock` whatever `fExpensiveChecks` says, and `src/yugen/state.cpp` `ConnectBlock`
+applies the block with `verify` set), and an explorer's indexes cost a `-reindex` on top. A restored
+node starts at the snapshot's block. It rebuilds its Yugen pool state (`yugen/`, not in the bundle)
+from the bundle's blocks at the first start, without verifying the proofs again (`Ensure` replays
+with `verify` off).
+
+```bash
+# ycashd: a copy of a synced fastnet datadir (block files only, then -reindex with the indexes on),
+# stopped at H with -stopatheight=H; the capture holds datadir/testnet-yb-fast/{blocks,chainstate,vaults}
+python3 -I snapshot.py all --network testnet-yb-fast --capture <snapdir>/tip-<H> --bin <beta6 bin dir> \
+  --flavour full-insight --rpcport 18886 \
+  --node-arg=-yugenb2verify=<b2verify> --node-arg=-yugenbplan=<yugen-bplan-v1 dir>
+# kogany: its network "Testnet" keeps state/v<major>/testnet and non_finalized_state/testnet
+python3 -I snapshot.py kogany --network testnet-yb-fast --cache <stopped cache clone> --height H \
+  --blockhash <hash at H> --out <dir> --version <release> --ycash-statement <bundle>/statement-ycash6.json
+```
+
+Published by `publish-s3.sh` under `testnet-yb-fast-insight/<H>/` (and `latest/`) and
+`kogany-testnet-yb-fast/<H>/` (and `latest-<state_format>/`). Signing: the bundle's small files
+(`manifest.json`, `SHA256SUMS`, the statement, `treestate.json`) are attached to a ycash-infra
+pre-release `state-<root>-<H>`, ycash-ops `sign-release` signs its `SHA256SUMS` there, and the
+`SHA256SUMS.minisig` it uploads is copied into the bundle directory before `publish-s3.sh` runs.
+
+Restore (ycashd), with ycash6 v6.24.0-beta6's `ycash-bootstrap`: write `ycash.conf` first, because the
+node check starts ycashd with it:
+
+```bash
+printf 'testnet=1\ntestnetprofile=fast\nexperimentalfeatures=1\ninsightexplorer=1\ntxindex=1\nyugenb2verify=<b2verify>\nyugenbplan=<plan dir>\n' >> <datadir>/ycash.conf
+ycash-bootstrap --network testnet-yb-fast --datadir <datadir> --state \
+  --source https://snapshots.ycash.team/testnet-yb-fast-insight/latest/ --ycashd "$(command -v ycashd)" --cli "$(command -v ycash-cli)"
+```
