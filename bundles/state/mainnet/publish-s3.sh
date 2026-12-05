@@ -4,20 +4,20 @@
 # file COPYING or https://www.opensource.org/licenses/mit-license.php .
 #
 # In plain words: copies one finished, verified mainnet or fast-testnet snapshot (a `ycash-state/2`,
-# `ycash-state/3` or `kogany-state/1`/`2` bundle directory) to the object store the snapshotter and the restore read, once. It
-# refuses to overwrite a published height, uploads the tarball (a `ycash-state/3` bundle: its parts, in
+# `ycash-state/3`, `ycash-state/4` or `kogany-state/1`/`2` bundle directory) to the object store the snapshotter and the restore read, once. It
+# refuses to overwrite a published height, uploads the tarball (a `ycash-state/3` or `/4` bundle: its parts, in
 # order) first and the manifest and its sums last (a reader never sees a manifest that names a file not
 # yet there), and moves `latest/manifest.json` only forward. It refuses any object over 49 GiB (the CDN
-# serves none over 50 GB). Each `ycash-state/3` part is uploaded with its SHA-256 in the object's
+# serves none over 50 GB). Each `ycash-state/3` or `/4` part is uploaded with its SHA-256 in the object's
 # metadata (`sha256`); a re-run after an interrupted upload skips a part only when `head-object` reports
 # its size and that hash, and after the parts every one is checked again by `head-object` before
 # `manifest.json`, `SHA256SUMS` and `latest/` are written. `DRY=1` prints the uploads and calls nothing.
 # The bucket and the credentials come from the caller; nothing account-specific is here.
 #
 # Usage:  publish-s3.sh DIR s3://bucket/prefix
-#   ycash-state/2, ycash-state/3:
+#   ycash-state/2, ycash-state/3, ycash-state/4:
 #                    <prefix>/<network>/<H>/<file>         and <prefix>/<network>/latest/manifest.json
-#   ycash-state/2, ycash-state/3 full-insight:
+#   ycash-state/2, ycash-state/3, ycash-state/4 full-insight:
 #                    <prefix>/<network>-insight/<H>/<file> and <prefix>/<network>-insight/latest/manifest.json
 #                    (its own latest: a full-insight datadir needs -insightexplorer -txindex to start)
 #   kogany-state/1, kogany-state/2 archive:
@@ -48,9 +48,9 @@ fi
 
 field() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$DIR/manifest.json" "$1"; }
 format=$(field format); network=$(field network); height=$(field height); tarball=$(field tarball)
-# what is uploaded first, in stream order: the tarball, or a ycash-state/3 bundle's parts
-# (for ycash-state/3, "<name> <sha256>" per part, from the manifest verify.py has just checked)
-if [ "$format" = ycash-state/3 ]; then
+# what is uploaded first, in stream order: the tarball, or a ycash-state/3 or /4 bundle's parts
+# (for those, "<name> <sha256>" per part, from the manifest verify.py has just checked)
+if [ "$format" = ycash-state/3 ] || [ "$format" = ycash-state/4 ]; then
   parts=$(python3 -I -c 'import json,sys; print("\n".join(p["name"] + " " + p["sha256"] for p in json.load(open(sys.argv[1]))["parts"]))' "$DIR/manifest.json")
   stored=$(cut -d' ' -f1 <<< "$parts")
 else
@@ -58,7 +58,7 @@ else
   stored=$tarball
 fi
 case "$format" in
-  ycash-state/2|ycash-state/3)
+  ycash-state/2|ycash-state/3|ycash-state/4)
     case "$(field flavour)" in
       full-insight) root="$BASE/$network-insight" ;;
       *) root="$BASE/$network" ;;
@@ -71,7 +71,7 @@ case "$format" in
       *) root="$BASE/kogany-$network" ;;
     esac
     latest="$root/latest-$(field state_format)/manifest.json" ;;
-  *) echo "$DIR: format $format is not a snapshot this script publishes (ycash-state/2, ycash-state/3, kogany-state/1, kogany-state/2)" >&2; exit 2 ;;
+  *) echo "$DIR: format $format is not a snapshot this script publishes (ycash-state/2, ycash-state/3, ycash-state/4, kogany-state/1, kogany-state/2)" >&2; exit 2 ;;
 esac
 dest="$root/$height"
 dry() { [ "${DRY:-0}" = 1 ]; }

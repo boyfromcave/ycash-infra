@@ -3,7 +3,7 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://www.opensource.org/licenses/mit-license.php .
 """Turn a captured mainnet datadir (supervise.py) into a `ycash-state/3` bundle (the tarball stored in
-parts), or a stopped kogany state cache into a `kogany-state/2` bundle, archive or pruned
+parts; `ycash-state/4` when the datadir holds Yugen proofs, `<network>/yugen/proofs/`), or a stopped kogany state cache into a `kogany-state/2` bundle, archive or pruned
 (bundles/state/FORMAT.md).
 
   snapshot.py statement  --capture S/H --bin BINDIR [--height H]   statement-ycash6.json, treestate.json
@@ -50,6 +50,11 @@ import threading
 import time
 
 FORMAT = "ycash-state/3"
+# A datadir with a Yugen proof store is packed as v4 (FORMAT.md): a Yugen bundle's proofs are sidecar data
+# outside the block files, and a restored node needs them to re-connect (-reindex) and serve its Yugen
+# blocks. Only the store's proof files go in; yugen/state.dat (the pool state) is rebuilt by the node.
+FORMAT_V4 = "ycash-state/4"
+YUGEN_PROOF = re.compile(r"(blk-)?[0-9a-f]{64}\.bin")
 PART_BYTES = 1 << 30            # 1 GiB: FORMAT.md v3 "Part size"
 KOGANY_FORMAT = "kogany-state/2"
 TOP_DIRS = ("blocks", "chainstate", "vaults", "yellowback")
@@ -337,8 +342,24 @@ def bundle_entries(root, network, flavour="full"):
                 if LEFT_OUT.search(p) or p == os.path.join(network, "yellowback", "carriers.dat"):
                     continue
                 found.append((p, False))
+    proofs = os.path.join(root, network, "yugen", "proofs")
+    if os.path.isdir(proofs):
+        found += [(os.path.join(network, "yugen"), True), (os.path.join(network, "yugen", "proofs"), True)]
+        for fn in os.listdir(proofs):
+            full = os.path.join(proofs, fn)
+            if not YUGEN_PROOF.fullmatch(fn):
+                continue                              # not a proof file of the store (none is expected)
+            if os.path.islink(full) or not os.path.isfile(full):
+                die("%s is neither a regular file nor a directory" % full)
+            found.append((os.path.join(network, "yugen", "proofs", fn), False))
     found.sort(key=lambda e: e[0].encode())
     return found
+
+
+def bundle_format(entries, network):
+    """v4 when the entries hold a Yugen proof file, else v3."""
+    prefix = os.path.join(network, "yugen", "proofs") + os.sep
+    return FORMAT_V4 if any(not d and p.startswith(prefix) for p, d in entries) else FORMAT
 
 
 class HashingReader:
@@ -486,7 +507,8 @@ def pack(a):
     t0 = time.time()
     log("packing %d entries (%s) into %s.NNN (parts of %d bytes)" % (len(entries), flavour, t, part_bytes))
     pk = pack_tree(root, net, entries, t, part_bytes=part_bytes)
-    pk.update({"entries": len(entries), "flavour": flavour, "pack_seconds": round(time.time() - t0)})
+    pk.update({"entries": len(entries), "flavour": flavour, "format": bundle_format(entries, net),
+               "pack_seconds": round(time.time() - t0)})
     dump(os.path.join(cap, "pack.json"), pk)
     log("packed %d bytes in %d part(s) in %.0f s, tree %s" % (pk["bytes"], len(pk["parts"]), time.time() - t0,
                                                             pk["tree_sha256"]))
@@ -522,7 +544,7 @@ def finalize(a):
                        if n.startswith("statement-") and n.endswith(".json"))
     m = dict(st)
     m.update({
-        "format": FORMAT, "line": "ycash6", "profile": NETWORKS[st["network"]]["profile"], "flavour": flavour,
+        "format": pk.get("format", FORMAT), "line": "ycash6", "profile": NETWORKS[st["network"]]["profile"], "flavour": flavour,
         "version": a.version or meta["version"], "commit": meta["commit"],
         "tarball": t, "sha256": pk["sha256"], "bytes": pk["bytes"], "parts": pk["parts"],
         "part_bytes": pk["part_bytes"], "unpacked_bytes": pk["unpacked_bytes"],

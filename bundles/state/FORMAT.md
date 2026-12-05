@@ -324,6 +324,55 @@ bundle is one part named `tarball`. Published v2 bundles stay valid; the parts o
 
 ---
 
+# State bundle with the Yugen proof store, format v4 (`ycash-state/4`)
+
+## In plain words
+
+On a network with Yugen blocks (the fast testnet from its Yugen activation), each Yugen bundle
+transaction commits to two proofs by their hashes, and the proofs themselves travel beside the block as
+**sidecar** data. They are not in the block files: ycashd keeps them in its proof store,
+`<network>/yugen/proofs/`. A v3 bundle copies the block files and the chain state but not that store.
+A node restored from one runs at the bundle's height, but it cannot connect its Yugen blocks again from
+its own files (`-reindex`, found building a fast-testnet snapshot on 2026-12-05). It also serves those
+blocks to peers without their proofs. v4 is v3 plus the proof store. Nothing else changes.
+
+## Contract
+
+Everything in v3's "Contract" applies, except what follows.
+
+**Tarball contents.** v1's entries, plus `<network>/yugen/`, `<network>/yugen/proofs/` and the store's
+proof files in it, named `<txid>.bin` (one bundle's two proofs) or `blk-<blockhash>.bin` (one block's
+sidecar as received). Both hashes are lowercase 64-digit hex. Nothing else may sit under `yugen/`:
+- `yugen/state.dat` (the Yugen pool state) is never packed. A node without it rebuilds the pool state
+  from the bundle's blocks at its first start (ycash6 `src/yugen/state.cpp`, "no state file ... replaying
+  blocks"), so the bundle's statement covers what the restored node holds. The pool state is in no
+  statement field.
+- `yugen/state.dat.stale` and other files are never packed either. The producer leaves out any file in
+  the store that is not a proof file.
+
+The proofs are checked against the hashes in the block whenever the node connects a block again, so a
+substituted proof file can stop a re-connect but cannot change any verdict.
+
+**When v4 is written.** The producer (`mainnet/snapshot.py pack`) writes `ycash-state/4` when the capture
+holds at least one proof file, and `ycash-state/3` otherwise. A mainnet bundle without Yugen blocks stays
+v3, so older restorers can still read it.
+
+**`manifest.json`.** v3's fields with `format: "ycash-state/4"`. The statement fields are v2's nine.
+
+**Where it is published.** As v3 (`<base>/<network>/<H>/`, `<base>/<network>-insight/<H>/`, each with
+`latest/manifest.json`; `mainnet/publish-s3.sh`).
+
+**Restoring.** A `ycash-bootstrap` that knows v4 (ycash6 `contrib/bootstrap`, upgrade/yugen after beta6) extracts `yugen/proofs/`
+with the rest and refuses any other entry under `yugen/`. By hand, as v3.
+
+## Compatibility
+
+A reader that does not know v4 refuses it by its format. Published v1-v3 bundles stay valid. A v3
+bundle that holds a `yugen/` entry is refused, by `verify.py` and by `ycash-bootstrap`. A fast-testnet
+`latest/` that moves to a v4 bundle needs a `ycash-bootstrap` that knows v4 to restore.
+
+---
+
 # kogany state cache, format v1 (`kogany-state/1`)
 
 ## In plain words

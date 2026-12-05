@@ -4,7 +4,7 @@
 # file COPYING or https://www.opensource.org/licenses/mit-license.php .
 """Check a state bundle directory against bundles/state/FORMAT.md, offline: `ycash-state/1` (the testnet
 bundle), `ycash-state/2` (mainnet and other single-producer bundles), `ycash-state/3` (v2 with the tarball
-stored in parts) and `kogany-state/1` / `kogany-state/2` (a kogany state cache; v2 records its storage
+stored in parts), `ycash-state/4` (v3 plus the Yugen proof store) and `kogany-state/1` / `kogany-state/2` (a kogany state cache; v2 records its storage
 mode, archive or pruned).
 
   python3 -I bundles/state/verify.py [--tree] DIR      DIR holds the tarball (or its parts), manifest.json, SHA256SUMS, ...
@@ -27,6 +27,8 @@ import tarfile
 FORMAT = "ycash-state/1"
 FORMAT_V2 = "ycash-state/2"
 FORMAT_V3 = "ycash-state/3"
+FORMAT_V4 = "ycash-state/4"     # v3 plus <network>/yugen/proofs/ (FORMAT.md v4)
+PARTED = (FORMAT_V3, FORMAT_V4)
 KOGANY_FORMAT = "kogany-state/1"
 KOGANY_FORMAT_V2 = "kogany-state/2"
 KOGANY_FORMATS = (KOGANY_FORMAT, KOGANY_FORMAT_V2)
@@ -34,7 +36,7 @@ STORAGE_MODES = ("archive", "pruned")
 # Zakura's Mainnet/Testnet retention floor (zakura-state constants.rs MIN_PRUNING_RETENTION): a pruned
 # kogany keeps the raw transactions of at least this many blocks below its finalized tip.
 MIN_PRUNING_RETENTION = 10_000
-FORMATS = (FORMAT, FORMAT_V2, FORMAT_V3)
+FORMATS = (FORMAT, FORMAT_V2, FORMAT_V3, FORMAT_V4)
 NETWORKS = ("testnet-yb-fast", "testnet-yb-slow", "testnet-legacy", "testnet", "main")
 STATEMENT_FIELDS = ("network", "height", "blockhash", "chainwork", "utxo_hash_serialized", "vault_statehash", "yed_statehash")
 MANIFEST_FIELDS = ("format", "line", "version", "flavour", "profile", "tarball", "sha256", "bytes", "created", "producer", "verifiers")
@@ -43,7 +45,8 @@ V2_STATEMENT_FIELDS = STATEMENT_FIELDS + ("finalsaplingroot", "chainsupply_zat")
 # other; a field may be null where its row says so. The restorer refuses a statement that lacks one
 # (ycash6 contrib/bootstrap/ycash-bootstrap STATEMENT_FIELDS_BY_FORMAT, at 19254db01), so the
 # publisher refuses it first.
-STATEMENT_FIELDS_BY_FORMAT = {FORMAT: STATEMENT_FIELDS, FORMAT_V2: V2_STATEMENT_FIELDS, FORMAT_V3: V2_STATEMENT_FIELDS}
+STATEMENT_FIELDS_BY_FORMAT = {FORMAT: STATEMENT_FIELDS, FORMAT_V2: V2_STATEMENT_FIELDS, FORMAT_V3: V2_STATEMENT_FIELDS,
+                              FORMAT_V4: V2_STATEMENT_FIELDS}
 V2_MANIFEST_FIELDS = MANIFEST_FIELDS + ("commit", "tree_sha256", "pins")
 V3_MANIFEST_FIELDS = V2_MANIFEST_FIELDS + ("part_bytes", "parts", "unpacked_bytes")
 # ycash-state/3: at most 1,000 parts, named `<tarball>.000` ... `<tarball>.999`
@@ -51,6 +54,10 @@ MAX_PARTS = 1000
 # No object of any bundle may exceed this: the CDN does not serve one over 50 GB (FORMAT.md v3).
 MAX_OBJECT_BYTES = 49 << 30
 TOP_DIRS = ("blocks", "chainstate", "vaults", "yellowback")
+# ycash-state/4 adds the Yugen proof store and nothing else under yugen/ (the pool state, yugen/state.dat, is
+# rebuilt by the node from the blocks): the same rule as ycash6 contrib/bootstrap/ycash-bootstrap YUGEN_ENTRY.
+V4_TOP_DIRS = TOP_DIRS + ("yugen",)
+YUGEN_ENTRY = re.compile(r"yugen(/proofs(/(blk-)?[0-9a-f]{64}\.bin)?)?")
 LEFT_OUT = re.compile(r"(^|/)(LOCK|LOG|LOG\.old)$")
 KOGANY_LEFT_OUT = re.compile(r"(^|/)(LOCK|LOG|LOG\.old.*)$")
 HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -159,7 +166,8 @@ def stream_sha256(paths):
     return h.hexdigest(), size
 
 
-def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_nf=0, unpacked=None, kdir="mainnet"):
+def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_nf=0, unpacked=None, kdir="mainnet",
+              fmt=FORMAT_V3):
     """Check the entries; with tree, return the tree hash of the members (else None). `path` is a file or
     a list of parts read as one stream. With `unpacked` (a list), append the regular files' total size.
     `kdir`: a kogany bundle's Zakura network directory (KOGANY_NETWORKS)."""
@@ -189,8 +197,11 @@ def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_n
                 if KOGANY_LEFT_OUT.search(n):
                     errors.append(f"tar: {e.name} is a file the format leaves out")
             else:
-                if parts[0] != network or len(parts) < 2 or parts[1] not in TOP_DIRS:
-                    errors.append(f"tar: {e.name} is not under {network}/{{{','.join(TOP_DIRS)}}}")
+                tops = V4_TOP_DIRS if fmt == FORMAT_V4 else TOP_DIRS
+                if parts[0] != network or len(parts) < 2 or parts[1] not in tops:
+                    errors.append(f"tar: {e.name} is not under {network}/{{{','.join(tops)}}}")
+                elif parts[1] == "yugen" and not YUGEN_ENTRY.fullmatch("/".join(parts[1:])):
+                    errors.append(f"tar: {e.name}: under yugen/ a bundle holds the proof store (yugen/proofs/<hash>.bin) only")
                 if LEFT_OUT.search(n) or n == f"{network}/yellowback/carriers.dat":
                     errors.append(f"tar: {e.name} is a file the format leaves out")
                 if flavour == "full" and n.startswith(f"{network}/blocks/insight-index"):
@@ -257,7 +268,7 @@ def check_sums(d, errors, digests=None):
 def check_sizes(d, m, errors):
     """The CDN guard (FORMAT.md v3): no file in a bundle directory over MAX_OBJECT_BYTES, in any format,
     and none over `part_bytes` in a v3 bundle. Checked before anything is hashed. False when one is."""
-    pb = m.get("part_bytes") if m.get("format") == FORMAT_V3 else None
+    pb = m.get("part_bytes") if m.get("format") in PARTED else None
     if not (isinstance(pb, int) and not isinstance(pb, bool) and pb > 0):
         pb = None
     ok = True
@@ -420,7 +431,7 @@ def verify(d, tree=False):
         return verify_kogany(d, m, raw, tree, errors)
     if m.get("format") not in FORMATS:
         errors.append(f"manifest: format {m.get('format')!r}, expected one of {FORMATS + KOGANY_FORMATS}")
-    v3 = m.get("format") == FORMAT_V3
+    v3 = m.get("format") in PARTED                  # v4 is v3 with the Yugen proof store
     v2 = m.get("format") == FORMAT_V2 or v3          # v3 is v2 with the tarball in parts
     fields = V3_MANIFEST_FIELDS if v3 else V2_MANIFEST_FIELDS if v2 else MANIFEST_FIELDS
     missing = [k for k in STATEMENT_FIELDS[:3] + fields if k not in m]
@@ -472,7 +483,7 @@ def verify(d, tree=False):
                     errors.append("manifest: sha256 / bytes do not match the parts joined in order")
                 unpacked = []
                 try:
-                    th = check_tar(paths, m["network"], m["flavour"], errors, tree=tree, unpacked=unpacked)
+                    th = check_tar(paths, m["network"], m["flavour"], errors, tree=tree, unpacked=unpacked, fmt=m["format"])
                 except (tarfile.TarError, OSError, EOFError) as e:
                     errors.append(f"tar: the parts joined do not read as one tar.gz: {e}")
                     th, unpacked = None, []
