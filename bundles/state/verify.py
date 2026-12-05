@@ -82,6 +82,22 @@ MAINNET_PINS = {
     2800000: "000003170414909d5104f4a71708eca4e5b545d231c412c2d3e0e3f33874facb",
 }
 
+# ycash6's compiled testnet-yb-fast pins (contrib/yellowback/profiles/testnet-yb-fast.toml at v6.24.0-beta6:
+# the genesis, `prefix.checkpoints` and the prefix's last block, the compiled checkpoint 510,247). A v2/v3
+# `testnet-yb-fast` bundle at H names every pin at or below H in its manifest `pins`, as on mainnet.
+FAST_PINS = {
+    0: "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38",
+    38000: "001e9a2d2e2892b88e9998cf7b079b41d59dd085423a921fe8386cecc42287b8",
+    207500: "0000257c4331b098045023fcfbfa2474681f4564ab483f84e4e1ad078e4acf44",
+    280000: "000420e7fcc3a49d729479fb0b560dd7b8617b178a08e9e389620a9d1dd6361a",
+    510247: "0000ec904003d5591290064b0b4d3ccddffe87ef2a3a131284438959bf68fb31",
+}
+# The networks a v2/v3 bundle names its pins for (the other testnets have none here yet).
+NETWORK_PINS = {"main": MAINNET_PINS, "testnet-yb-fast": FAST_PINS}
+# kogany bundles: the manifest's network, and the directory Zakura keeps it in under state/v<major>/ and
+# non_finalized_state/ (kogany's network "Testnet" is the fast profile, its README "Ports").
+KOGANY_NETWORKS = {"main": "mainnet", "testnet-yb-fast": "testnet"}
+
 
 def tree_line(digest, path):
     """One line of a bundle's tree hash: `<sha256>  <path>\\n`, per regular file, in tar order."""
@@ -143,9 +159,10 @@ def stream_sha256(paths):
     return h.hexdigest(), size
 
 
-def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_nf=0, unpacked=None):
+def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_nf=0, unpacked=None, kdir="mainnet"):
     """Check the entries; with tree, return the tree hash of the members (else None). `path` is a file or
-    a list of parts read as one stream. With `unpacked` (a list), append the regular files' total size."""
+    a list of parts read as one stream. With `unpacked` (a list), append the regular files' total size.
+    `kdir`: a kogany bundle's Zakura network directory (KOGANY_NETWORKS)."""
     names = []
     nf_seen = 0
     total = 0
@@ -164,11 +181,11 @@ def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_n
             if kogany:
                 if parts[0] == "non_finalized_state":
                     nf_seen += e.isfile()
-                    if len(parts) > 1 and parts[1] != "mainnet":
-                        errors.append(f"tar: {e.name} is not under non_finalized_state/mainnet/")
+                    if len(parts) > 1 and parts[1] != kdir:
+                        errors.append(f"tar: {e.name} is not under non_finalized_state/{kdir}/")
                 elif parts[0] != "state" or (len(parts) > 1 and not re.fullmatch(r"v\d+", parts[1])) or \
-                        (len(parts) > 2 and parts[2] != "mainnet"):
-                    errors.append(f"tar: {e.name} is not under state/v<major>/mainnet/ or non_finalized_state/mainnet/")
+                        (len(parts) > 2 and parts[2] != kdir):
+                    errors.append(f"tar: {e.name} is not under state/v<major>/{kdir}/ or non_finalized_state/{kdir}/")
                 if KOGANY_LEFT_OUT.search(n):
                     errors.append(f"tar: {e.name} is a file the format leaves out")
             else:
@@ -298,9 +315,10 @@ def check_parts(m, errors):
 
 
 def kogany_tarball_name(m):
-    """`kogany-main-<H>-state-<state_format>.tar.gz`, with `-pruned` before `.tar.gz` for a pruned v2 bundle."""
+    """`kogany-<network>-<H>-state-<state_format>.tar.gz` (`kogany-main-...` on mainnet), with `-pruned`
+    before `.tar.gz` for a pruned v2 bundle."""
     suffix = "-pruned" if m.get("storage_mode") == "pruned" else ""
-    return f"kogany-main-{m['height']}-state-{m['state_format']}{suffix}.tar.gz"
+    return f"kogany-{m.get('network', 'main')}-{m['height']}-state-{m['state_format']}{suffix}.tar.gz"
 
 
 def check_storage_mode(m, errors):
@@ -339,13 +357,14 @@ def verify_kogany(d, m, raw, tree, errors):
         return errors + [f"manifest: missing {', '.join(missing)}"]
     if not check_sizes(d, m, errors):
         return errors
-    if m["line"] != "kogany" or m["network"] != "main":
+    if m["line"] != "kogany" or m["network"] not in KOGANY_NETWORKS:
         errors.append(f"manifest: line {m['line']!r}, network {m['network']!r}")
+        return errors
     if not re.fullmatch(r"\d+\.\d+\.\d+", str(m["state_format"])):
         errors.append(f"manifest: state_format {m['state_format']!r}")
     if not HEX64.fullmatch(str(m["blockhash"])):
         errors.append("manifest: blockhash is not 64 hex digits")
-    pin = MAINNET_PINS.get(m["height"])
+    pin = NETWORK_PINS.get(m["network"], {}).get(m["height"])
     if pin and pin != m["blockhash"]:
         errors.append(f"manifest: blockhash at {m['height']} is not ycash6's pin {pin}")
     if m["format"] == KOGANY_FORMAT_V2:
@@ -366,7 +385,7 @@ def verify_kogany(d, m, raw, tree, errors):
     if not isinstance(nf, int) or nf < 0:
         errors.append(f"manifest: non_finalized_blocks {nf!r}")
         nf = 0
-    th = check_tar(tp, "state", "full", errors, tree=tree, kogany=True, kogany_nf=nf)
+    th = check_tar(tp, "state", "full", errors, tree=tree, kogany=True, kogany_nf=nf, kdir=KOGANY_NETWORKS[m["network"]])
     if th is not None and th != m["tree_sha256"]:
         errors.append("manifest: tree_sha256 does not match the tarball's members")
     return errors
@@ -479,8 +498,8 @@ def verify(d, tree=False):
     if v2:
         if "ycash6" not in names:
             errors.append("v2: statement-ycash6.json is required")
-        if m["network"] == "main":
-            want = {str(h): x for h, x in MAINNET_PINS.items() if h <= m["height"]}
+        if m["network"] in NETWORK_PINS:
+            want = {str(h): x for h, x in NETWORK_PINS[m["network"]].items() if h <= m["height"]}
             if m["pins"] != want:
                 errors.append(f"manifest: pins {m['pins']} are not ycash6's compiled pins at or below {m['height']}")
         if not HEX64.fullmatch(str(m["tree_sha256"])):

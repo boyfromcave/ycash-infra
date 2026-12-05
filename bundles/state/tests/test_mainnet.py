@@ -620,5 +620,93 @@ class Kogany(unittest.TestCase):
             self.assertTrue(any("kogany-state/2 fields" in e for e in verify.verify(out)))
 
 
+FAST_H = 514300
+FAST_BH = "ab" * 32
+
+
+class FastTestnet(unittest.TestCase):
+    """`--network testnet-yb-fast`: the datadir's testnet-yb-fast/ directory, the profile `fast`, the fast
+    pins, and the kogany cache's `testnet` directory."""
+
+    def capture(self, tmp):
+        cap = os.path.join(tmp, "tip-%d" % FAST_H)
+        net = os.path.join(cap, "datadir", "testnet-yb-fast")
+        write(os.path.join(net, "blocks", "blk00000.dat"), b"blocks")
+        write(os.path.join(net, "blocks", "index", "000003.ldb"), b"index")
+        write(os.path.join(net, "blocks", "insight-index", "000004.ldb"), b"address index")
+        write(os.path.join(net, "chainstate", "000005.ldb"), b"coins")
+        write(os.path.join(net, "vaults", "CURRENT"), b"MANIFEST-000001\n")
+        write(os.path.join(net, "wallet.dat"), b"never packed")
+        write(os.path.join(net, "yugen", "state.dat"), b"rebuilt by the node from blocks")
+        with open(os.path.join(cap, "capture.json"), "w") as f:
+            json.dump({"height": FAST_H}, f)
+        out = os.path.join(cap, "bundle")
+        os.makedirs(out)
+        st = {"network": "testnet-yb-fast", "height": FAST_H, "blockhash": FAST_BH, "chainwork": "00" * 32,
+              "utxo_hash_serialized": "11" * 32, "vault_statehash": "22" * 32, "yed_statehash": None,
+              "finalsaplingroot": "33" * 32, "chainsupply_zat": 123}
+        snapshot.dump(os.path.join(out, "statement-ycash6.json"), st)
+        snapshot.dump(os.path.join(out, "treestate.json"), {"height": FAST_H})
+        pins = {str(h): x for h, x in verify.FAST_PINS.items()}
+        snapshot.dump(os.path.join(cap, "meta.json"), {"time": 1796000000, "version": "6.24.0-beta6",
+                                                       "commit": "2b5403bd9", "pins": pins})
+        return cap, out
+
+    def test_fast_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cap, out = self.capture(tmp)
+            a = argparse.Namespace(capture=cap, version=None, purpose=None, part_bytes=None,
+                                   network="testnet-yb-fast")
+            quiet(snapshot.pack, a)
+            quiet(snapshot.finalize, a)
+            self.assertEqual(verify.verify(out, tree=True), [])
+            with open(os.path.join(out, "manifest.json")) as f:
+                m = json.load(f)
+            self.assertEqual((m["network"], m["profile"], m["flavour"]), ("testnet-yb-fast", "fast", "full-insight"))
+            self.assertEqual(m["tarball"], "ycash6-testnet-yb-fast-514300-full-insight.tar.gz")
+            data = b""
+            for p in m["parts"]:
+                with open(os.path.join(out, p["name"]), "rb") as f:
+                    data += f.read()
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+                names = t.getnames()
+            self.assertIn("testnet-yb-fast/blocks/insight-index/000004.ldb", names)
+            self.assertFalse(any("wallet" in n or "yugen" in n for n in names))
+            # published under the network's own -insight root, never under main-insight/
+            r = subprocess.run(["bash", os.path.join(STATE, "mainnet", "publish-s3.sh"), out, "s3://bucket-name/snapshots"],
+                               env=dict(os.environ, DRY="1"), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("s3://bucket-name/snapshots/testnet-yb-fast-insight/514300/manifest.json", r.stdout)
+            self.assertIn("testnet-yb-fast-insight/latest/manifest.json", r.stdout)
+            self.assertNotIn("main-insight", r.stdout)
+            # a pin that is not the fast network's is refused
+            m["pins"]["510247"] = "ee" * 32
+            snapshot.dump(os.path.join(out, "manifest.json"), m)
+            snapshot.write_sums(out)
+            self.assertTrue(any("pins" in e for e in verify.verify(out)))
+
+    def test_kogany_fast_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            v = os.path.join(tmp, "cache", "state", "v30", "testnet")
+            write(os.path.join(v, "version"), b"30.8.0")
+            write(os.path.join(v, "000012.sst"), b"sst")
+            write(os.path.join(tmp, "cache", "non_finalized_state", "testnet", "00" * 32), b"block")
+            out = os.path.join(tmp, "out")
+            a = argparse.Namespace(cache=os.path.join(tmp, "cache"), height=FAST_H, blockhash=FAST_BH, out=out,
+                                   version="kogany test", ycash_statement=None, check_stopped=False,
+                                   network="testnet-yb-fast")
+            quiet(snapshot.kogany, a)
+            self.assertEqual(verify.verify(out, tree=True), [])
+            with open(os.path.join(out, "manifest.json")) as f:
+                m = json.load(f)
+            self.assertEqual((m["network"], m["tarball"]),
+                             ("testnet-yb-fast", "kogany-testnet-yb-fast-514300-state-30.8.0.tar.gz"))
+            with tarfile.open(os.path.join(out, m["tarball"])) as t:
+                self.assertIn("state/v30/testnet/000012.sst", t.getnames())
+            # a mainnet cache (state/v*/mainnet) is not a fast-testnet bundle
+            rewrite(out, dict(m, network="main", tarball="kogany-main-514300-state-30.8.0.tar.gz"))
+            self.assertTrue(verify.verify(out))
+
+
 if __name__ == "__main__":
     unittest.main()

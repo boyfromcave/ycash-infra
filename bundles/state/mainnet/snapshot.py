@@ -65,7 +65,23 @@ STATE_DIR = os.path.dirname(HERE)
 # block UPGRADE_YCASH.hashActivationBlock at 570,000, the chain-supply checkpoint block at 2,800,000).
 # The same table is vendored in verify.py and in kogany's qa/kogany_checkpoints.py.
 sys.path.insert(0, STATE_DIR)
-from verify import MAINNET_PINS, canonical, check_storage_mode, kogany_tarball_name, tree_line  # noqa: E402
+from verify import KOGANY_NETWORKS, NETWORK_PINS, canonical, check_storage_mode, kogany_tarball_name, tree_line  # noqa: E402
+
+# The networks this tool packs (`--network`, default main): the offline node's network settings and the
+# manifest's `profile` (FORMAT.md). The fast testnet's offline node also needs Yugen's verifier settings
+# (`--node-arg=-yugenb2verify=... --node-arg=-yugenbplan=...`): ycashd refuses to start without them on a
+# network with a Yugen height (ycash6 src/init.cpp, "Review item (5)").
+NETWORKS = {
+    "main": {"conf": "", "profile": ""},
+    "testnet-yb-fast": {"conf": "testnet=1\ntestnetprofile=fast\n", "profile": "fast"},
+}
+
+
+def network_of(a):
+    net = getattr(a, "network", None) or "main"
+    if net not in NETWORKS:
+        die("--network %s: one of %s" % (net, ", ".join(sorted(NETWORKS))))
+    return net
 
 
 def clone_tree(src, dst):
@@ -108,13 +124,14 @@ def sha256_file(path):
 class Node:
     """ycashd started offline on a scratch datadir."""
 
-    def __init__(self, bindir, datadir, rpcport, insight=False):
+    def __init__(self, bindir, datadir, rpcport, insight=False, network="main", node_args=()):
         self.bindir, self.datadir, self.rpcport = bindir, datadir, rpcport
+        self.node_args = list(node_args)
         # No rpcuser/rpcpassword: ycashd writes a .cookie that ycash-cli reads from -datadir.
         with open(os.path.join(datadir, "ycash.conf"), "w") as f:
             f.write("server=1\nrpcbind=127.0.0.1\nrpcallowip=127.0.0.1\nrpcport=%d\n"
                     "listen=0\nconnect=127.0.0.1:9\ndnsseed=0\ndisablewallet=1\nshowmetrics=0\n"
-                    % rpcport + (INSIGHT_CONF if insight else ""))
+                    % rpcport + NETWORKS[network]["conf"] + (INSIGHT_CONF if insight else ""))
         self.proc = None
 
     def cli(self, *args, check=True):
@@ -130,7 +147,7 @@ class Node:
     def start(self, logpath):
         out = open(logpath, "ab")
         self.proc = subprocess.Popen([os.path.join(self.bindir, "ycashd"), "-datadir=%s" % self.datadir,
-                                      "-daemon=0"], stdin=subprocess.DEVNULL, stdout=out,
+                                      "-daemon=0"] + self.node_args, stdin=subprocess.DEVNULL, stdout=out,
                                      stderr=subprocess.STDOUT, start_new_session=True)
         out.close()
         last, same = None, 0
@@ -167,9 +184,9 @@ def ycashd_version(bindir):
     return (mm.group(1), mm.group(2)) if mm else (full, "")
 
 
-def capture_flavour(cap, wanted=None):
+def capture_flavour(cap, wanted=None, network="main"):
     """The capture's flavour: full-insight when it holds blocks/insight-index/ with a file in it."""
-    idx = os.path.join(cap, "datadir", "main", "blocks", "insight-index")
+    idx = os.path.join(cap, "datadir", network, "blocks", "insight-index")
     found = "full-insight" if os.path.isdir(idx) and os.listdir(idx) else "full"
     if wanted and wanted != found:
         die("--flavour %s, but the capture is %s (%s): %s" % (
@@ -213,17 +230,24 @@ def statement(a):
     cap = os.path.abspath(a.capture)
     capture = load(os.path.join(cap, "capture.json"))
     h = a.height if a.height is not None else capture["height"]
-    src = os.path.join(cap, "datadir", "main")
+    net = network_of(a)
+    src = os.path.join(cap, "datadir", net)
     if not os.path.isdir(os.path.join(src, "chainstate")):
         die("%s holds no chainstate" % src)
-    flavour = capture_flavour(cap, a.flavour)
+    flavour = capture_flavour(cap, a.flavour, net)
     out = os.path.join(cap, "bundle")
     os.makedirs(out, exist_ok=True)
     scratch = os.path.join(cap, "scratch")
     if os.path.exists(scratch):
         shutil.rmtree(scratch)
-    clone_tree(src, scratch)
-    node = Node(a.bin, scratch, a.rpcport, insight=flavour == "full-insight")
+    # ycashd keeps mainnet's files at the datadir's root and a testnet's in its own subdirectory
+    if net == "main":
+        clone_tree(src, scratch)
+    else:
+        os.makedirs(scratch)
+        clone_tree(src, os.path.join(scratch, net))
+    node = Node(a.bin, scratch, a.rpcport, insight=flavour == "full-insight", network=net,
+                node_args=getattr(a, "node_arg", None) or ())
     insight = None
     t0 = time.time()
     try:
@@ -260,7 +284,7 @@ def statement(a):
                 die("yed_getstatehash is not at %s" % bh)
             yed = y.get("statehash")
         pins = {}
-        for ph, phash in sorted(MAINNET_PINS.items()):
+        for ph, phash in sorted(NETWORK_PINS[net].items()):
             if ph > h:
                 break
             got = node.cli("getblockhash", ph).stdout.strip()
@@ -276,7 +300,7 @@ def statement(a):
         node.stop()
         shutil.rmtree(scratch, ignore_errors=True)
     supply = (blk.get("chainSupply") or {}).get("chainValueZat")
-    st = {"network": "main", "height": h, "blockhash": bh, "chainwork": hdr["chainwork"],
+    st = {"network": net, "height": h, "blockhash": bh, "chainwork": hdr["chainwork"],
           "utxo_hash_serialized": utxo["hash_serialized"], "vault_statehash": vault, "yed_statehash": yed,
           "finalsaplingroot": blk["finalsaplingroot"], "chainsupply_zat": supply}
     dump(os.path.join(out, "statement-ycash6.json"), st)
@@ -449,18 +473,19 @@ def pack(a):
     root = os.path.join(cap, "datadir")
     out = os.path.join(cap, "bundle")
     os.makedirs(out, exist_ok=True)
-    flavour = capture_flavour(cap, getattr(a, "flavour", None))
-    entries = bundle_entries(root, "main", flavour)
-    if not any(p == "main/chainstate" for p, _ in entries):
-        die("no main/chainstate in %s" % root)
-    t = os.path.join(out, tarball_name("main", h, flavour))
+    net = network_of(a)
+    flavour = capture_flavour(cap, getattr(a, "flavour", None), net)
+    entries = bundle_entries(root, net, flavour)
+    if not any(p == net + "/chainstate" for p, _ in entries):
+        die("no %s/chainstate in %s" % (net, root))
+    t = os.path.join(out, tarball_name(net, h, flavour))
     part_bytes = getattr(a, "part_bytes", None) or PART_BYTES
     if part_bytes < 1:
         die("--part-bytes must be positive")
     remove_stale(out, t)
     t0 = time.time()
     log("packing %d entries (%s) into %s.NNN (parts of %d bytes)" % (len(entries), flavour, t, part_bytes))
-    pk = pack_tree(root, "main", entries, t, part_bytes=part_bytes)
+    pk = pack_tree(root, net, entries, t, part_bytes=part_bytes)
     pk.update({"entries": len(entries), "flavour": flavour, "pack_seconds": round(time.time() - t0)})
     dump(os.path.join(cap, "pack.json"), pk)
     log("packed %d bytes in %d part(s) in %.0f s, tree %s" % (pk["bytes"], len(pk["parts"]), time.time() - t0,
@@ -486,7 +511,9 @@ def finalize(a):
         die("the statement was taken as %s, the tarball packed as %s" % (meta["flavour"], flavour))
     if getattr(a, "flavour", None) and a.flavour != flavour:
         die("--flavour %s, but the tarball was packed as %s" % (a.flavour, flavour))
-    t = tarball_name("main", st["height"], flavour)
+    if st["network"] not in NETWORKS:
+        die("the statement's network %r is not one of %s" % (st["network"], ", ".join(sorted(NETWORKS))))
+    t = tarball_name(st["network"], st["height"], flavour)
     if "parts" not in pk:
         die("pack.json has no parts (an earlier ycash-state/2 pack): run pack again")
     if [p["name"] for p in pk["parts"]] != ["%s.%03d" % (t, i) for i in range(len(pk["parts"]))]:
@@ -495,7 +522,7 @@ def finalize(a):
                        if n.startswith("statement-") and n.endswith(".json"))
     m = dict(st)
     m.update({
-        "format": FORMAT, "line": "ycash6", "profile": "", "flavour": flavour,
+        "format": FORMAT, "line": "ycash6", "profile": NETWORKS[st["network"]]["profile"], "flavour": flavour,
         "version": a.version or meta["version"], "commit": meta["commit"],
         "tarball": t, "sha256": pk["sha256"], "bytes": pk["bytes"], "parts": pk["parts"],
         "part_bytes": pk["part_bytes"], "unpacked_bytes": pk["unpacked_bytes"],
@@ -527,15 +554,17 @@ def kogany(a):
         die("--storage-mode pruned needs --lowest-retained-height (the node's pruneheight)")
     if mode == "archive" and low is not None:
         die("--lowest-retained-height is for --storage-mode pruned")
+    net = network_of(a)
+    kdir = KOGANY_NETWORKS[net]
     cache = os.path.abspath(a.cache)
     vdir = None
     for major in sorted(os.listdir(os.path.join(cache, "state")), reverse=True):
-        cand = os.path.join(cache, "state", major, "mainnet")
+        cand = os.path.join(cache, "state", major, kdir)
         if re.fullmatch(r"v\d+", major) and os.path.isdir(cand):
             vdir = cand
             break
     if not vdir:
-        die("no state/v*/mainnet under %s" % cache)
+        die("no state/v*/%s under %s" % (kdir, cache))
     with open(os.path.join(vdir, "version")) as f:
         sv = f.read().strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", sv):
@@ -549,16 +578,16 @@ def kogany(a):
     stage = os.path.join(out, ".stage")
     if os.path.exists(stage):
         shutil.rmtree(stage)
-    rel = os.path.join("state", os.path.basename(os.path.dirname(vdir)), "mainnet")
+    rel = os.path.join("state", os.path.basename(os.path.dirname(vdir)), kdir)
     os.makedirs(os.path.dirname(os.path.join(stage, rel)))
     clone_tree(vdir, os.path.join(stage, rel))
     # the non-finalized state (the blocks above the finalized tip; kogany restores them on
     # reopen): part of the snapshot whenever the cache has any, so the bundle's tip is the node's tip
-    nf = os.path.join(cache, "non_finalized_state", "mainnet")
+    nf = os.path.join(cache, "non_finalized_state", kdir)
     nf_files = sorted(os.listdir(nf)) if os.path.isdir(nf) else []
     if nf_files:
         os.makedirs(os.path.join(stage, "non_finalized_state"))
-        clone_tree(nf, os.path.join(stage, "non_finalized_state", "mainnet"))
+        clone_tree(nf, os.path.join(stage, "non_finalized_state", kdir))
     entries = []
     for dirpath, dirnames, filenames in os.walk(stage):
         if dirpath == stage:
@@ -570,7 +599,7 @@ def kogany(a):
             if not LEFT_OUT.search(p):
                 entries.append((p, False))
     entries.sort(key=lambda e: e[0].encode())
-    m = {"format": KOGANY_FORMAT, "line": "kogany", "network": "main", "height": a.height,
+    m = {"format": KOGANY_FORMAT, "line": "kogany", "network": net, "height": a.height,
          "blockhash": a.blockhash, "state_format": sv, "producer": "ycash-infra/mainnet-snapshot",
          "version": a.version, "agrees_with": None, "non_finalized_blocks": len(nf_files),
          "storage_mode": mode, "lowest_retained_height": low}
@@ -586,10 +615,10 @@ def kogany(a):
               "bytes": os.path.getsize(os.path.join(out, name)), "tree_sha256": tree})
     if a.ycash_statement:
         y = load(a.ycash_statement)
-        if y["height"] != a.height or y["blockhash"] != a.blockhash:  # the tip: compare the same height
+        if y["height"] != a.height or y["blockhash"] != a.blockhash or y["network"] != net:  # the tip: compare the same height
             die("the ycash6 statement is at %d %s, not %d %s" % (y["height"], y["blockhash"], a.height, a.blockhash))
         m["agrees_with"] = "ycash6:%s" % sha256_file(a.ycash_statement)
-    pins_at = MAINNET_PINS.get(a.height)
+    pins_at = NETWORK_PINS[net].get(a.height)
     if pins_at and pins_at != a.blockhash:
         die("pin %d is %s, not %s" % (a.height, pins_at, a.blockhash))
     dump(os.path.join(out, "manifest.json"), m)
@@ -612,8 +641,15 @@ def main(argv=None):
                         help="full | full-insight (default: the capture's; refused when the capture differs)")
         sp.add_argument("--part-bytes", type=int, default=PART_BYTES,
                         help="the size of every part but the last (default 1 GiB; FORMAT.md v3)")
+        sp.add_argument("--network", choices=sorted(NETWORKS), default="main",
+                        help="the capture's network: its directory datadir/<network>/ (default main)")
+        sp.add_argument("--node-arg", action="append", default=[],
+                        help="an extra ycashd argument for the offline node, repeatable (the fast testnet: "
+                             "--node-arg=-yugenb2verify=<b2verify> --node-arg=-yugenbplan=<plan dir>)")
     sp = sub.add_parser("kogany")
-    sp.add_argument("--cache", required=True, help="kogany's cache dir (holds state/v<major>/mainnet)")
+    sp.add_argument("--cache", required=True, help="kogany's cache dir (holds state/v<major>/mainnet, or testnet)")
+    sp.add_argument("--network", choices=sorted(KOGANY_NETWORKS), default="main",
+                    help="main, or testnet-yb-fast (kogany's \"Testnet\": state/v<major>/testnet)")
     sp.add_argument("--height", type=int, required=True)
     sp.add_argument("--blockhash", required=True)
     sp.add_argument("--out", required=True)
