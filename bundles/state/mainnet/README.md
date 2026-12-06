@@ -1,4 +1,4 @@
-# Mainnet snapshots (`ycash-state/3`, `ycash-state/2`, `kogany-state/1`, `kogany-state/2`)
+# Mainnet snapshots (`ycash-state/3`, `ycash-state/4`, `ycash-state/2`, `kogany-state/1`, `kogany-state/2`)
 
 ## In plain words
 
@@ -75,7 +75,8 @@ periodic: every snapshot here is either an epoch boundary another tool compares 
      H, checks every compiled pin at or below H, and writes `z_gettreestate H`.
    - `pack`: the tarball from the untouched clone, cut into parts of 1 GiB as it is written
      (`<tarball>.000`, `.001`, ...; `--part-bytes` for another size), and its tree hash. From beta3
-     the producer writes only `ycash-state/3`, a bundle of one part included; the parts joined in
+     the producer writes only `ycash-state/3` (`ycash-state/4` when the capture holds a Yugen proof store,
+     `<network>/yugen/proofs/`, which goes in with it; `yugen/state.dat` never does), a bundle of one part included; the parts joined in
      order are byte for byte the one-file `ycash-state/2` tarball of the same clone.
    - `finalize`: `manifest.json` (with `parts`, `part_bytes`, `unpacked_bytes`) and `SHA256SUMS`.
    - Then `verify.py --tree`.

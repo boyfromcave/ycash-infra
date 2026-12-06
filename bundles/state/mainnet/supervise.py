@@ -9,7 +9,7 @@
 For each height H not yet captured the node runs as `ycashd -datadir=D -daemon=0 -stopatheight=H`.
 `-stopatheight` (ycash6 `src/main.cpp`, ActivateBestChain) shuts the node down cleanly with its chain
 state exactly at H and connects nothing above it. The moment it exits, the bundle's parts of the
-datadir (blocks/, chainstate/, vaults/, yellowback/) are cloned into `S/H/datadir/main/` with APFS
+datadir (blocks/, chainstate/, vaults/, yellowback/, and the Yugen proof store yugen/proofs/) are cloned into `S/H/datadir/main/` with APFS
 copy-on-write (`cp -c`, seconds and almost no space: the clone shares every extent with the live
 datadir until the node rewrites it), and the node is started again towards the next height. Packing,
 the statement and the checks (`snapshot.py`) then run on the clone while the node syncs on.
@@ -34,7 +34,9 @@ import time
 
 STOP_LINE = "-stopatheight: the active chain is at height %d; shutting down"
 TIP_RE = re.compile(r"UpdateTip: new best hash=([0-9a-f]{64}) height=(\d+)")
-BUNDLE_DIRS = ("blocks", "chainstate", "vaults", "yellowback")
+# yugen/proofs: the Yugen proof store, which a ycash-state/4 bundle carries (FORMAT.md v4); never the rest of
+# yugen/ (state.dat is rebuilt by the node). snapshot.py packs v4 only when the store holds a proof file.
+BUNDLE_DIRS = ("blocks", "chainstate", "vaults", "yellowback", os.path.join("yugen", "proofs"))
 
 
 def clone_tree(src, dst):
@@ -132,7 +134,11 @@ class Supervisor:
         t0 = time.time()
         for d in BUNDLE_DIRS:
             src = os.path.join(self.netpath, d)
+            for link in (src, os.path.dirname(src)):    # yugen/proofs: neither it nor yugen/ may be a link
+                if link != self.netpath and os.path.islink(link):
+                    raise RuntimeError("%s is a symbolic link: refusing to follow it" % link)
             if os.path.isdir(src):
+                os.makedirs(os.path.dirname(os.path.join(dst, d)), exist_ok=True)
                 clone_tree(src, os.path.join(dst, d))
         t1 = time.time()
         rec = {"height": height, "method": method, "stopped_at": stopped_at,

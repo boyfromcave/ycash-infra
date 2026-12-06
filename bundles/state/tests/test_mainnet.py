@@ -2,7 +2,7 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://www.opensource.org/licenses/mit-license.php .
 """Offline tests of the mainnet snapshot tool (bundles/state/mainnet/snapshot.py: pack, finalize, kogany)
-and of verify.py's `ycash-state/2`, `ycash-state/3` and `kogany-state/1`/`2` rules, on stand-in datadirs
+and of verify.py's `ycash-state/2`, `ycash-state/3`, `ycash-state/4` and `kogany-state/1`/`2` rules, on stand-in datadirs
 (no node)."""
 
 import argparse
@@ -24,6 +24,7 @@ sys.path.insert(0, STATE)
 sys.path.insert(0, os.path.join(STATE, "mainnet"))
 
 import snapshot  # noqa: E402
+import supervise  # noqa: E402
 import verify  # noqa: E402
 
 H = 570000
@@ -684,6 +685,148 @@ class FastTestnet(unittest.TestCase):
             snapshot.dump(os.path.join(out, "manifest.json"), m)
             snapshot.write_sums(out)
             self.assertTrue(any("pins" in e for e in verify.verify(out)))
+
+    PROOF = "ab" * 32 + ".bin"
+    SIDECAR = "blk-" + "cd" * 32 + ".bin"
+
+    def test_fast_bundle_with_yugen_proofs_is_v4(self):
+        """ycash-state/4 (FORMAT.md): the Yugen proof store goes in, the pool state and any other file under
+        yugen/ stay out, and verify.py refuses yugen/ in a v3 bundle and anything but the store in a v4 one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cap, out = self.capture(tmp)
+            proofs = os.path.join(cap, "datadir", "testnet-yb-fast", "yugen", "proofs")
+            write(os.path.join(proofs, self.PROOF), b"\x02\x01a\x01b")
+            write(os.path.join(proofs, self.SIDECAR), b"sidecar")
+            write(os.path.join(proofs, "notes.txt"), b"not a proof file")
+            a = argparse.Namespace(capture=cap, version=None, purpose=None, part_bytes=None,
+                                   network="testnet-yb-fast")
+            quiet(snapshot.pack, a)
+            quiet(snapshot.finalize, a)
+            self.assertEqual(verify.verify(out, tree=True), [])
+            with open(os.path.join(out, "manifest.json")) as f:
+                m = json.load(f)
+            self.assertEqual(m["format"], "ycash-state/4")
+            data = b""
+            for p in m["parts"]:
+                with open(os.path.join(out, p["name"]), "rb") as f:
+                    data += f.read()
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+                names = [n.rstrip("/") for n in t.getnames()]
+            base = "testnet-yb-fast/yugen"
+            self.assertEqual(sorted(n for n in names if n.startswith(base)),
+                             [base, base + "/proofs", base + "/proofs/" + self.PROOF, base + "/proofs/" + self.SIDECAR])
+            r = subprocess.run(["bash", os.path.join(STATE, "mainnet", "publish-s3.sh"), out, "s3://bucket-name/snapshots"],
+                               env=dict(os.environ, DRY="1"), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("testnet-yb-fast-insight/514300/" + m["parts"][0]["name"], r.stdout)
+            # the same stream labelled v3: yugen/ is not a v3 directory
+            rewrite(out, dict(m, format="ycash-state/3"))
+            self.assertTrue(any("is not under testnet-yb-fast/{blocks,chainstate,vaults,yellowback}" in e
+                                for e in verify.verify(out)))
+
+    def pack_fast(self, cap):
+        a = argparse.Namespace(capture=cap, version=None, purpose=None, part_bytes=None, network="testnet-yb-fast")
+        quiet(snapshot.pack, a)
+        quiet(snapshot.finalize, a)
+
+    def test_no_proof_file_packs_v3_without_yugen(self):
+        """An empty yugen/proofs/, or a yugen/ with only state.dat, is no proof store: v3, no yugen/ entry."""
+        for proofs_dir in (True, False):
+            with self.subTest(empty_proofs_dir=proofs_dir), tempfile.TemporaryDirectory() as tmp:
+                cap, out = self.capture(tmp)                 # yugen/state.dat only
+                if proofs_dir:
+                    os.makedirs(os.path.join(cap, "datadir", "testnet-yb-fast", "yugen", "proofs"))
+                    write(os.path.join(cap, "datadir", "testnet-yb-fast", "yugen", "proofs", "notes.txt"), b"x")
+                self.pack_fast(cap)
+                self.assertEqual(verify.verify(out, tree=True), [])
+                with open(os.path.join(out, "manifest.json")) as f:
+                    m = json.load(f)
+                self.assertEqual(m["format"], "ycash-state/3")
+                data = b""
+                for p in m["parts"]:
+                    with open(os.path.join(out, p["name"]), "rb") as f:
+                        data += f.read()
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+                    self.assertFalse(any("yugen" in n for n in t.getnames()))
+
+    def test_a_symlinked_yugen_store_is_refused(self):
+        for link in ("yugen", os.path.join("yugen", "proofs")):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as tmp:
+                cap, out = self.capture(tmp)
+                net = os.path.join(cap, "datadir", "testnet-yb-fast")
+                elsewhere = os.path.join(tmp, "elsewhere")
+                write(os.path.join(elsewhere, "proofs", self.PROOF), b"p")
+                write(os.path.join(elsewhere, self.PROOF), b"p")
+                shutil.rmtree(os.path.join(net, "yugen"))
+                if link == "yugen":
+                    os.symlink(elsewhere, os.path.join(net, "yugen"))
+                else:
+                    os.makedirs(os.path.join(net, "yugen"))
+                    os.symlink(elsewhere, os.path.join(net, link))
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    self.pack_fast(cap)
+
+    def test_the_supervisor_captures_the_proof_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.path.join(tmp, "data")
+            write(os.path.join(data, "blocks", "blk00000.dat"), b"blocks")
+            write(os.path.join(data, "chainstate", "000005.ldb"), b"coins")
+            write(os.path.join(data, "yugen", "proofs", self.PROOF), b"p")
+            write(os.path.join(data, "yugen", "state.dat"), b"rebuilt by the node")
+            write(os.path.join(data, "wallet.dat"), b"never")
+            a = argparse.Namespace(datadir=data, netdir="", snapdir=os.path.join(tmp, "snap"), bin=tmp)
+            sup = supervise.Supervisor(a)
+            dst_root, rec, _ = sup.clone("h", 1, "now", 0, "stopatheight")
+            got = sorted(os.path.relpath(os.path.join(d, f), os.path.join(dst_root, "datadir", "main"))
+                         for d, _, fs in os.walk(os.path.join(dst_root, "datadir", "main")) for f in fs)
+            self.assertEqual(got, ["blocks/blk00000.dat", "chainstate/000005.ldb", "yugen/proofs/" + self.PROOF])
+            # a symlinked yugen/ is refused, not followed
+            shutil.rmtree(os.path.join(data, "yugen"))
+            os.symlink(os.path.join(tmp, "snap"), os.path.join(data, "yugen"))
+            with self.assertRaises(RuntimeError):
+                sup.clone("h2", 2, "now", 0, "stopatheight")
+
+    def test_v4_yugen_directories_are_directories(self):
+        proof = "testnet-yb-fast/yugen/proofs/" + self.PROOF
+        for name, is_dir in (("testnet-yb-fast/yugen", False), ("testnet-yb-fast/yugen/proofs", False), (proof, True)):
+            with self.subTest(name=name):
+                raw = io.BytesIO()
+                with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.GNU_FORMAT) as t:
+                    for n, d in (("testnet-yb-fast/blocks", True), ("testnet-yb-fast/chainstate", True), (name, is_dir)):
+                        ti = tarfile.TarInfo(n)
+                        if d:
+                            ti.type = tarfile.DIRTYPE
+                            t.addfile(ti)
+                        else:
+                            ti.size = 1
+                            t.addfile(ti, io.BytesIO(b"x"))
+                with tempfile.NamedTemporaryFile(suffix=".tar.gz") as f:
+                    f.write(raw.getvalue())
+                    f.flush()
+                    errors = []
+                    verify.check_tar(f.name, "testnet-yb-fast", "full", errors, fmt="ycash-state/4")
+                self.assertTrue(any("are directories, the proofs regular files" in e for e in errors), errors)
+
+    def test_v4_takes_only_the_proof_store_under_yugen(self):
+        for extra in ("yugen/state.dat", "yugen/proofs/notes.txt", "yugen/other/x"):
+            with self.subTest(extra=extra):
+                raw = io.BytesIO()
+                with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.GNU_FORMAT) as t:
+                    for n in ("testnet-yb-fast/blocks", "testnet-yb-fast/chainstate", "testnet-yb-fast/" + extra):
+                        ti = tarfile.TarInfo(n)
+                        ti.mtime = 0
+                        if n.endswith(("blocks", "chainstate")):
+                            ti.type = tarfile.DIRTYPE
+                            t.addfile(ti)
+                        else:
+                            ti.size = 1
+                            t.addfile(ti, io.BytesIO(b"x"))
+                with tempfile.NamedTemporaryFile(suffix=".tar.gz") as f:
+                    f.write(raw.getvalue())
+                    f.flush()
+                    errors = []
+                    verify.check_tar(f.name, "testnet-yb-fast", "full", errors, fmt="ycash-state/4")
+                self.assertTrue(any("holds the proof store" in e for e in errors), errors)
 
     def test_kogany_fast_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
