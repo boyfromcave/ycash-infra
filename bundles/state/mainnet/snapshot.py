@@ -342,18 +342,33 @@ def bundle_entries(root, network, flavour="full"):
                 if LEFT_OUT.search(p) or p == os.path.join(network, "yellowback", "carriers.dat"):
                     continue
                 found.append((p, False))
-    proofs = os.path.join(root, network, "yugen", "proofs")
-    if os.path.isdir(proofs):
-        found += [(os.path.join(network, "yugen"), True), (os.path.join(network, "yugen", "proofs"), True)]
-        for fn in os.listdir(proofs):
-            full = os.path.join(proofs, fn)
-            if not YUGEN_PROOF.fullmatch(fn):
-                continue                              # not a proof file of the store (none is expected)
-            if os.path.islink(full) or not os.path.isfile(full):
-                die("%s is neither a regular file nor a directory" % full)
-            found.append((os.path.join(network, "yugen", "proofs", fn), False))
+    found += yugen_entries(root, network)
     found.sort(key=lambda e: e[0].encode())
     return found
+
+
+def yugen_entries(root, network):
+    """The Yugen proof store's entries (v4): yugen/ and yugen/proofs/ as directories and the store's proof
+    files, or none when it holds no proof file (the bundle is then v3, which has no yugen/). A symlinked
+    yugen/ or yugen/proofs/, or a proof name that is not a regular file, is refused, never followed."""
+    yugen = os.path.join(root, network, "yugen")
+    proofs = os.path.join(yugen, "proofs")
+    for d in (yugen, proofs):
+        if os.path.islink(d):
+            die("%s is a symbolic link: refusing to follow it" % d)
+    if not os.path.isdir(proofs):
+        return []
+    files = []
+    for fn in sorted(os.listdir(proofs)):
+        if not YUGEN_PROOF.fullmatch(fn):
+            continue                                  # not a proof file of the store (none is expected)
+        full = os.path.join(proofs, fn)
+        if os.path.islink(full) or not os.path.isfile(full):
+            die("%s is not a regular file" % full)
+        files.append((os.path.join(network, "yugen", "proofs", fn), False))
+    if not files:
+        return []
+    return [(os.path.join(network, "yugen"), True), (os.path.join(network, "yugen", "proofs"), True)] + files
 
 
 def bundle_format(entries, network):

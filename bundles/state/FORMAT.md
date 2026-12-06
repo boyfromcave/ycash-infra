@@ -340,9 +340,13 @@ blocks to peers without their proofs. v4 is v3 plus the proof store. Nothing els
 
 Everything in v3's "Contract" applies, except what follows.
 
-**Tarball contents.** v1's entries, plus `<network>/yugen/`, `<network>/yugen/proofs/` and the store's
+**Tarball contents.** v3's entries, plus `<network>/yugen/`, `<network>/yugen/proofs/` and the store's
 proof files in it, named `<txid>.bin` (one bundle's two proofs) or `blk-<blockhash>.bin` (one block's
-sidecar as received). Both hashes are lowercase 64-digit hex. Nothing else may sit under `yugen/`:
+sidecar as received). Both hashes are lowercase 64-digit hex. `yugen/` and `yugen/proofs/` are
+directory entries and the proof files regular files; any other type is refused. The proof files are
+ordinary members of the tarball: they count in `tree_sha256` (one tree line each) and in
+`unpacked_bytes`, and sit in the one bytewise entry order. The two directory entries are written only
+together with at least one proof file. Nothing else may sit under `yugen/`:
 - `yugen/state.dat` (the Yugen pool state) is never packed. A node without it rebuilds the pool state
   from the bundle's blocks at its first start (ycash6 `src/yugen/state.cpp`, "no state file ... replaying
   blocks"), so the bundle's statement covers what the restored node holds. The pool state is in no
@@ -353,8 +357,10 @@ sidecar as received). Both hashes are lowercase 64-digit hex. Nothing else may s
 The proofs are checked against the hashes in the block whenever the node connects a block again, so a
 substituted proof file can stop a re-connect but cannot change any verdict.
 
-**When v4 is written.** The producer (`mainnet/snapshot.py pack`) writes `ycash-state/4` when the capture
-holds at least one proof file, and `ycash-state/3` otherwise. A mainnet bundle without Yugen blocks stays
+**When v4 is written.** The capture (`mainnet/supervise.py`) clones `yugen/proofs/` with the bundle's
+other directories. The producer (`mainnet/snapshot.py pack`) writes `ycash-state/4` when the capture
+holds at least one proof file, and `ycash-state/3` with no `yugen/` entry otherwise (an empty store, or
+only `state.dat`). Neither follows a symbolic link: a linked `yugen/` or `yugen/proofs/` is refused. A mainnet bundle without Yugen blocks stays
 v3, so older restorers can still read it.
 
 **`manifest.json`.** v3's fields with `format: "ycash-state/4"`. The statement fields are v2's nine.
@@ -362,14 +368,22 @@ v3, so older restorers can still read it.
 **Where it is published.** As v3 (`<base>/<network>/<H>/`, `<base>/<network>-insight/<H>/`, each with
 `latest/manifest.json`; `mainnet/publish-s3.sh`).
 
-**Restoring.** A `ycash-bootstrap` that knows v4 (ycash6 `contrib/bootstrap`, upgrade/yugen after beta6) extracts `yugen/proofs/`
-with the rest and refuses any other entry under `yugen/`. By hand, as v3.
+**Restoring.** Only a `ycash-bootstrap` from ycash6 `upgrade/yugen` after beta6 (boyfromcave/ycash6#210)
+restores v4. It extracts `yugen/proofs/` with the rest and refuses any other entry under `yugen/`. By
+hand: as v3.
 
 ## Compatibility
 
-A reader that does not know v4 refuses it by its format. Published v1-v3 bundles stay valid. A v3
-bundle that holds a `yugen/` entry is refused, by `verify.py` and by `ycash-bootstrap`. A fast-testnet
-`latest/` that moves to a v4 bundle needs a `ycash-bootstrap` that knows v4 to restore.
+A reader that does not know v4 refuses it by its format. The released beta6 `ycash-bootstrap` refuses
+it that way, so a fast-testnet `latest/` that moves to a v4 bundle can be restored only by the
+`ycash-bootstrap` from `upgrade/yugen` after beta6 (boyfromcave/ycash6#210). Published v1-v3 bundles stay
+valid. A v3 bundle that holds a `yugen/` entry is refused, by `verify.py` and by `ycash-bootstrap`.
+
+The testnet chart's snapshotter (`charts/ycash-testnet/files/snapshot.sh`, `ycash-state/1`, off by
+default) packs blocks, chainstate, vaults and yellowback only, and `publish-s3` writes its manifest to
+`<network>/latest/`. It must stay **off on a network with Yugen blocks**, for two reasons:
+- its bundle would lack the proof store;
+- it would overwrite a v4 `latest/manifest.json` with a v1 one.
 
 ---
 

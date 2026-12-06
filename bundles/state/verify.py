@@ -200,8 +200,12 @@ def check_tar(path, network, flavour, errors, tree=False, kogany=False, kogany_n
                 tops = V4_TOP_DIRS if fmt == FORMAT_V4 else TOP_DIRS
                 if parts[0] != network or len(parts) < 2 or parts[1] not in tops:
                     errors.append(f"tar: {e.name} is not under {network}/{{{','.join(tops)}}}")
-                elif parts[1] == "yugen" and not YUGEN_ENTRY.fullmatch("/".join(parts[1:])):
-                    errors.append(f"tar: {e.name}: under yugen/ a bundle holds the proof store (yugen/proofs/<hash>.bin) only")
+                elif parts[1] == "yugen":
+                    rel = "/".join(parts[1:])
+                    if not YUGEN_ENTRY.fullmatch(rel):
+                        errors.append(f"tar: {e.name}: under yugen/ a bundle holds the proof store (yugen/proofs/<hash>.bin) only")
+                    elif (rel in ("yugen", "yugen/proofs")) != e.isdir() or not (e.isdir() or e.isfile()):
+                        errors.append(f"tar: {e.name}: yugen/ and yugen/proofs/ are directories, the proofs regular files")
                 if LEFT_OUT.search(n) or n == f"{network}/yellowback/carriers.dat":
                     errors.append(f"tar: {e.name} is a file the format leaves out")
                 if flavour == "full" and n.startswith(f"{network}/blocks/insight-index"):
