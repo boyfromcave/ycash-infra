@@ -396,7 +396,7 @@ variable "networks" {
         predict_b_top_ms      = optional(number, 0)
         # Batch submission (submittransfers, yugen-bundler ce606e7 or later; docs/batch-submit.md):
         # 0 = yugen-bundlerd's own default (4 checks, 60 s, 4 calls, 128 items, 32 MiB), flag left out.
-        # batch_body_max at most 64 MiB, the proxy's request-body cap.
+        # batch_body_max at most 64000000, the proxy's request-body cap (Caddy max_size 64MB = 64,000,000 bytes).
         batch_checks          = optional(number, 0)
         batch_check_timeout_s = optional(number, 0)
         batch_inflight        = optional(number, 0)
@@ -659,7 +659,7 @@ variable "networks" {
       alltrue([for v in [n.yugen.bundler.batch_checks, n.yugen.bundler.batch_inflight] : v >= 0 && v <= 16 && floor(v) == v]) &&
       n.yugen.bundler.batch_check_timeout_s >= 0 && n.yugen.bundler.batch_check_timeout_s <= 600 && floor(n.yugen.bundler.batch_check_timeout_s) == n.yugen.bundler.batch_check_timeout_s &&
       n.yugen.bundler.batch_max >= 0 && n.yugen.bundler.batch_max <= 128 && floor(n.yugen.bundler.batch_max) == n.yugen.bundler.batch_max &&
-      n.yugen.bundler.batch_body_max >= 0 && n.yugen.bundler.batch_body_max <= 67108864 && floor(n.yugen.bundler.batch_body_max) == n.yugen.bundler.batch_body_max &&
+      n.yugen.bundler.batch_body_max >= 0 && n.yugen.bundler.batch_body_max <= 64000000 && floor(n.yugen.bundler.batch_body_max) == n.yugen.bundler.batch_body_max &&
       (n.yugen.bundler.wallet == null ? true : (
         n.yugen.bundler.wallet.port >= 1024 && n.yugen.bundler.wallet.port <= 65535 && floor(n.yugen.bundler.wallet.port) == n.yugen.bundler.wallet.port && n.yugen.bundler.wallet.port != n.yugen.bundler.port &&
         n.yugen.bundler.wallet.rate_per_s > 0 && n.yugen.bundler.wallet.rate_per_s <= 100 &&
@@ -668,7 +668,7 @@ variable "networks" {
         n.yugen.bundler.wallet.conn_rate_limit >= 1 && n.yugen.bundler.wallet.conn_rate_limit <= 10000 && floor(n.yugen.bundler.wallet.conn_rate_limit) == n.yugen.bundler.wallet.conn_rate_limit
       ))
     )])
-    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle 1-128; sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; wallet: port 1024-65535 and not the bundler's port, rate_per_s above 0 to 100, burst and submit_cost 1-1000 (submit_cost at most burst), pending and inflight 1-256, conn_rate_limit 1-10000; whole numbers."
+    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle 1-128; sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; wallet: port 1024-65535 and not the bundler's port, rate_per_s above 0 to 100, burst and submit_cost 1-1000 (submit_cost at most burst), pending and inflight 1-256, conn_rate_limit 1-10000; batch_body_max 0-64000000 (the proxy cap); whole numbers."
   }
   validation {
     condition = alltrue([for k, n in var.networks : try(n.yugen.host, null) == null ? true : (

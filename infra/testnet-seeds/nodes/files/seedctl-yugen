@@ -75,7 +75,7 @@ yugen_check() { # file name
       and ([.yugen.bundler.batch_checks // 0, .yugen.bundler.batch_inflight // 0] | all(whole(0; 16)))
       and ((.yugen.bundler.batch_check_timeout_s // 0) | whole(0; 600))
       and ((.yugen.bundler.batch_max // 0) | whole(0; 128))
-      and ((.yugen.bundler.batch_body_max // 0) | whole(0; 67108864))
+      and ((.yugen.bundler.batch_body_max // 0) | whole(0; 64000000))
       and (.yugen.bundler.wallet == null or (.yugen.bundler.wallet as $w | .yugen.bundler.port as $p |
         ($w.port | whole(1024; 65535)) and $w.port != $p
         and ($w.rate_per_s | type == "number" and . > 0 and . <= 100)
