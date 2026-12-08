@@ -406,8 +406,8 @@ variable "networks" {
         # yugen_checktransfer's cheap/proofs modes, ycash6 #214): the credentialed listener answers
         # after the node's cheap checks, proof_checks background workers verify the proofs
         # (0 = yugen-bundlerd's own default, 2). false: the synchronous check, as before.
-        admit_first           = optional(bool, false)
-        proof_checks          = optional(number, 0)
+        admit_first  = optional(bool, false)
+        proof_checks = optional(number, 0)
         # The open wallet route (yugen-bundler docs/open-wallet-route.md): submittransfer and
         # gettransferstatus without a credential at https://<hostname>/wallet, on its own loopback
         # port; per client a token bucket (rate_per_s, burst; a submission costs submit_cost tokens),
