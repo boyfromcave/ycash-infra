@@ -212,7 +212,9 @@ variable "networks" {
     (an A record for the host's address, Let's Encrypt over HTTP-01), basic auth required
     (var.yugen_bundler_auth). `activation_height` is the network's Yugen height (the release's; 0 is
     the placeholder, which no plan accepts); `max_bundle`, `sub_leaves`, `per_block` are its bundle
-    shape, `b2workers` its System B verifiers at once (each about 5-10 GB of memory; 0 = as memory
+    shape (`max_bundle` at most 128: a conservative bound of this module, not the protocol's, whose
+    tree of 4 leaves a group and 5 levels holds 1,024; yugen-bundlerd's own default is 4,096 and it
+    closes a bundle early when the next merge would not fit a block), `b2workers` its System B verifiers at once (each about 5-10 GB of memory; 0 = as memory
     allows), `b2timeout_s` a verification's deadline. `min_deliver_transfers` (default 1, at most
     `max_bundle`) is the fewest transfers a bundle is handed to the node with: above 1, a sub-bundle
     proven before its siblings is held for the merge. `predict_a_ms`, `predict_b_internal_ms` and
@@ -639,7 +641,8 @@ variable "networks" {
       can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", n.yugen.bundler.hostname)) &&
       n.yugen.bundler.activation_height >= 0 && floor(n.yugen.bundler.activation_height) == n.yugen.bundler.activation_height &&
       n.yugen.bundler.port >= 1024 && n.yugen.bundler.port <= 65535 && floor(n.yugen.bundler.port) == n.yugen.bundler.port &&
-      alltrue([for v in [n.yugen.bundler.max_bundle, n.yugen.bundler.sub_leaves, n.yugen.bundler.per_block] : v >= 1 && v <= 64 && floor(v) == v]) &&
+      n.yugen.bundler.max_bundle >= 1 && n.yugen.bundler.max_bundle <= 128 && floor(n.yugen.bundler.max_bundle) == n.yugen.bundler.max_bundle &&
+      alltrue([for v in [n.yugen.bundler.sub_leaves, n.yugen.bundler.per_block] : v >= 1 && v <= 64 && floor(v) == v]) &&
       n.yugen.bundler.b2workers >= 0 && n.yugen.bundler.b2workers <= 64 && floor(n.yugen.bundler.b2workers) == n.yugen.bundler.b2workers &&
       n.yugen.bundler.b2timeout_s >= 30 && n.yugen.bundler.b2timeout_s <= 3600 && floor(n.yugen.bundler.b2timeout_s) == n.yugen.bundler.b2timeout_s &&
       n.yugen.bundler.mem_limit_mb >= 2048 && n.yugen.bundler.mem_limit_mb <= 524288 && floor(n.yugen.bundler.mem_limit_mb) == n.yugen.bundler.mem_limit_mb &&
@@ -653,7 +656,7 @@ variable "networks" {
         n.yugen.bundler.wallet.conn_rate_limit >= 1 && n.yugen.bundler.wallet.conn_rate_limit <= 10000 && floor(n.yugen.bundler.wallet.conn_rate_limit) == n.yugen.bundler.wallet.conn_rate_limit
       ))
     )])
-    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle, sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; wallet: port 1024-65535 and not the bundler's port, rate_per_s above 0 to 100, burst and submit_cost 1-1000 (submit_cost at most burst), pending and inflight 1-256, conn_rate_limit 1-10000; whole numbers."
+    error_message = "networks: a yugen bundler: hostname a lowercase DNS name; activation_height the network's Yugen height (0 = the placeholder, refused at plan); port 1024-65535; max_bundle 1-128; sub_leaves, per_block 1-64; min_deliver_transfers 1 to max_bundle; predict_*_ms 0-3600000; b2workers 0-64; b2timeout_s 30-3600; mem_limit_mb 2048-524288; wallet: port 1024-65535 and not the bundler's port, rate_per_s above 0 to 100, burst and submit_cost 1-1000 (submit_cost at most burst), pending and inflight 1-256, conn_rate_limit 1-10000; whole numbers."
   }
   validation {
     condition = alltrue([for k, n in var.networks : try(n.yugen.host, null) == null ? true : (

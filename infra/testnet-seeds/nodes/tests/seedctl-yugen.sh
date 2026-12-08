@@ -75,3 +75,13 @@ for bad in '.port = 18240' '.submit_cost = 31' '.rate_per_s = 0' '.pending = 0' 
   ! yugen_check "$T/b.json" yb-fast 2>/dev/null || fail "accepted: $bad"
 done
 ok "bad wallet values refused"
+
+# 5. the bundle size bound: max_bundle and min_deliver_transfers up to 128 (the 100-transfer bundle test)
+conf "$T/m.json" "$W"
+jq '.yugen.bundler.max_bundle = 128 | .yugen.bundler.min_deliver_transfers = 100' "$T/m.json" > "$T/m2.json"
+yugen_check "$T/m2.json" yb-fast || fail "max_bundle 128 with min_deliver_transfers 100 refused"
+for bad in '.yugen.bundler.max_bundle = 129' '.yugen.bundler.min_deliver_transfers = 129' '.yugen.bundler.sub_leaves = 65'; do
+  jq "$bad" "$T/m.json" > "$T/m3.json"
+  ! yugen_check "$T/m3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
+done
+ok "max_bundle and min_deliver_transfers up to 128; sub_leaves still at most 64"

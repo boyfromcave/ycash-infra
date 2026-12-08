@@ -60,11 +60,12 @@ yugen_check() { # file name
       and (.yugen.bundler.auth | test("^[A-Za-z0-9._-]{1,32}:[A-Za-z0-9._~-]{24,128}$"))
       and (.yugen.bundler.activation_height | whole(1; 100000000))
       and (.yugen.bundler.port | whole(1024; 65535))
-      and ([.yugen.bundler.max_bundle, .yugen.bundler.sub_leaves, .yugen.bundler.per_block] | all(whole(1; 64)))
+      and (.yugen.bundler.max_bundle | whole(1; 128))
+      and ([.yugen.bundler.sub_leaves, .yugen.bundler.per_block] | all(whole(1; 64)))
       and (.yugen.bundler.b2workers | whole(0; 64))
       and (.yugen.bundler.b2timeout_s | whole(30; 3600))
       and (.yugen.bundler.mem_limit_mb | whole(2048; 524288))
-      and ((.yugen.bundler.min_deliver_transfers // 1) | whole(1; 64))
+      and ((.yugen.bundler.min_deliver_transfers // 1) | whole(1; 128))
       and ([.yugen.bundler.predict_a_ms // 0, .yugen.bundler.predict_b_internal_ms // 0, .yugen.bundler.predict_b_top_ms // 0] | all(whole(0; 3600000)))
       and (.yugen.bundler.wallet == null or (.yugen.bundler.wallet as $w | .yugen.bundler.port as $p |
         ($w.port | whole(1024; 65535)) and $w.port != $p
