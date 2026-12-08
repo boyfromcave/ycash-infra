@@ -394,6 +394,14 @@ variable "networks" {
         predict_a_ms          = optional(number, 0)
         predict_b_internal_ms = optional(number, 0)
         predict_b_top_ms      = optional(number, 0)
+        # Batch submission (submittransfers, yugen-bundler ce606e7 or later; docs/batch-submit.md):
+        # 0 = yugen-bundlerd's own default (4 checks, 60 s, 4 calls, 128 items, 32 MiB), flag left out.
+        # batch_body_max at most 64 MiB, the proxy's request-body cap.
+        batch_checks          = optional(number, 0)
+        batch_check_timeout_s = optional(number, 0)
+        batch_inflight        = optional(number, 0)
+        batch_max             = optional(number, 0)
+        batch_body_max        = optional(number, 0)
         # The open wallet route (yugen-bundler docs/open-wallet-route.md): submittransfer and
         # gettransferstatus without a credential at https://<hostname>/wallet, on its own loopback
         # port; per client a token bucket (rate_per_s, burst; a submission costs submit_cost tokens),
@@ -648,6 +656,10 @@ variable "networks" {
       n.yugen.bundler.mem_limit_mb >= 2048 && n.yugen.bundler.mem_limit_mb <= 524288 && floor(n.yugen.bundler.mem_limit_mb) == n.yugen.bundler.mem_limit_mb &&
       n.yugen.bundler.min_deliver_transfers >= 1 && n.yugen.bundler.min_deliver_transfers <= n.yugen.bundler.max_bundle && floor(n.yugen.bundler.min_deliver_transfers) == n.yugen.bundler.min_deliver_transfers &&
       alltrue([for v in [n.yugen.bundler.predict_a_ms, n.yugen.bundler.predict_b_internal_ms, n.yugen.bundler.predict_b_top_ms] : v >= 0 && v <= 3600000 && floor(v) == v]) &&
+      alltrue([for v in [n.yugen.bundler.batch_checks, n.yugen.bundler.batch_inflight] : v >= 0 && v <= 16 && floor(v) == v]) &&
+      n.yugen.bundler.batch_check_timeout_s >= 0 && n.yugen.bundler.batch_check_timeout_s <= 600 && floor(n.yugen.bundler.batch_check_timeout_s) == n.yugen.bundler.batch_check_timeout_s &&
+      n.yugen.bundler.batch_max >= 0 && n.yugen.bundler.batch_max <= 128 && floor(n.yugen.bundler.batch_max) == n.yugen.bundler.batch_max &&
+      n.yugen.bundler.batch_body_max >= 0 && n.yugen.bundler.batch_body_max <= 67108864 && floor(n.yugen.bundler.batch_body_max) == n.yugen.bundler.batch_body_max &&
       (n.yugen.bundler.wallet == null ? true : (
         n.yugen.bundler.wallet.port >= 1024 && n.yugen.bundler.wallet.port <= 65535 && floor(n.yugen.bundler.wallet.port) == n.yugen.bundler.wallet.port && n.yugen.bundler.wallet.port != n.yugen.bundler.port &&
         n.yugen.bundler.wallet.rate_per_s > 0 && n.yugen.bundler.wallet.rate_per_s <= 100 &&
