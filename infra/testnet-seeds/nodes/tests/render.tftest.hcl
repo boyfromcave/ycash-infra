@@ -1081,7 +1081,7 @@ run "yugen_bundler_host" {
   assert {
     condition = jsonencode(jsondecode(base64decode(output.network_configs["yb-fast"])).yugen.bundler) == jsonencode({
       activation_height = 600000, auth = "prover:abcdefghijklmnopqrstuvwxyz0123", b2timeout_s = 600, b2workers = 0, hostname = "bundler.example.org",
-    max_bundle = 4, mem_limit_mb = 24576, min_deliver_transfers = 1, network = 1, per_block = 4, port = 18240, predict_a_ms = 0, predict_b_internal_ms = 0, predict_b_top_ms = 0, sub_leaves = 4, wallet = null })
+    batch_body_max = 0, batch_check_timeout_s = 0, batch_checks = 0, batch_inflight = 0, batch_max = 0, max_bundle = 4, mem_limit_mb = 24576, min_deliver_transfers = 1, network = 1, per_block = 4, port = 18240, predict_a_ms = 0, predict_b_internal_ms = 0, predict_b_top_ms = 0, sub_leaves = 4, wallet = null })
     error_message = "the bundler's config: its name, height, credential, the defaults, the testnet network byte"
   }
   assert {

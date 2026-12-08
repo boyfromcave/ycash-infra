@@ -85,3 +85,14 @@ for bad in '.yugen.bundler.max_bundle = 129' '.yugen.bundler.min_deliver_transfe
   ! yugen_check "$T/m3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
 done
 ok "max_bundle and min_deliver_transfers up to 128; sub_leaves still at most 64"
+
+# 6. the batch flags (submittransfers): left out at 0, rendered when set, bounded
+jq '.yugen.bundler.batch_checks = 6 | .yugen.bundler.batch_body_max = 64000000' "$T/n.json" > "$T/b.json"
+yugen_check "$T/b.json" yb-fast || fail "batch flags refused"
+o=$(yg_bundler_opts "$T/b.json")
+[ "$o" = ', "--batch-checks", "6", "--batch-body-max", "64000000"' ] || fail "batch flags: $o"
+for bad in '.yugen.bundler.batch_body_max = 64000001' '.yugen.bundler.batch_max = 129' '.yugen.bundler.batch_checks = 17'; do
+  jq "$bad" "$T/n.json" > "$T/b3.json"
+  ! yugen_check "$T/b3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
+done
+ok "batch flags: left out at 0, rendered when set, body at most 64000000 bytes (Caddy 64MB)"
