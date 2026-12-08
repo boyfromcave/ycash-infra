@@ -402,6 +402,12 @@ variable "networks" {
         batch_inflight        = optional(number, 0)
         batch_max             = optional(number, 0)
         batch_body_max        = optional(number, 0)
+        # Admit first, verify behind (yugen-bundler docs/admit-first.md; needs a node with
+        # yugen_checktransfer's cheap/proofs modes, ycash6 #214): the credentialed listener answers
+        # after the node's cheap checks, proof_checks background workers verify the proofs
+        # (0 = yugen-bundlerd's own default, 2). false: the synchronous check, as before.
+        admit_first           = optional(bool, false)
+        proof_checks          = optional(number, 0)
         # The open wallet route (yugen-bundler docs/open-wallet-route.md): submittransfer and
         # gettransferstatus without a credential at https://<hostname>/wallet, on its own loopback
         # port; per client a token bucket (rate_per_s, burst; a submission costs submit_cost tokens),
@@ -660,6 +666,7 @@ variable "networks" {
       n.yugen.bundler.batch_check_timeout_s >= 0 && n.yugen.bundler.batch_check_timeout_s <= 600 && floor(n.yugen.bundler.batch_check_timeout_s) == n.yugen.bundler.batch_check_timeout_s &&
       n.yugen.bundler.batch_max >= 0 && n.yugen.bundler.batch_max <= 128 && floor(n.yugen.bundler.batch_max) == n.yugen.bundler.batch_max &&
       n.yugen.bundler.batch_body_max >= 0 && n.yugen.bundler.batch_body_max <= 64000000 && floor(n.yugen.bundler.batch_body_max) == n.yugen.bundler.batch_body_max &&
+      n.yugen.bundler.proof_checks >= 0 && n.yugen.bundler.proof_checks <= 16 && floor(n.yugen.bundler.proof_checks) == n.yugen.bundler.proof_checks &&
       (n.yugen.bundler.wallet == null ? true : (
         n.yugen.bundler.wallet.port >= 1024 && n.yugen.bundler.wallet.port <= 65535 && floor(n.yugen.bundler.wallet.port) == n.yugen.bundler.wallet.port && n.yugen.bundler.wallet.port != n.yugen.bundler.port &&
         n.yugen.bundler.wallet.rate_per_s > 0 && n.yugen.bundler.wallet.rate_per_s <= 100 &&

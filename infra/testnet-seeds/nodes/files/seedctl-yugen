@@ -34,6 +34,8 @@ yg_bundler_opts() {
              (.yugen.bundler.batch_inflight // 0 | select(. > 0) | "--batch-inflight", tostring),
              (.yugen.bundler.batch_max // 0 | select(. > 0) | "--batch-max", tostring),
              (.yugen.bundler.batch_body_max // 0 | select(. > 0) | "--batch-body-max", tostring),
+             (.yugen.bundler.admit_first // false | select(.) | "--admit-first", "1"),
+             (if (.yugen.bundler.admit_first // false) then (.yugen.bundler.proof_checks // 0 | select(. > 0) | "--proof-checks", tostring) else empty end),
              (.yugen.bundler.wallet // empty | "--wallet-listen", "127.0.0.1:\(.port)", "--wallet-trust-forwarded",
                "--wallet-rate", (.rate_per_s | tostring), "--wallet-burst", (.burst | tostring), "--wallet-submit-cost", (.submit_cost | tostring),
                "--wallet-pending", (.pending | tostring), "--wallet-inflight", (.inflight | tostring))]
@@ -76,6 +78,8 @@ yugen_check() { # file name
       and ((.yugen.bundler.batch_check_timeout_s // 0) | whole(0; 600))
       and ((.yugen.bundler.batch_max // 0) | whole(0; 128))
       and ((.yugen.bundler.batch_body_max // 0) | whole(0; 64000000))
+      and ((.yugen.bundler.admit_first // false) | type == "boolean")
+      and ((.yugen.bundler.proof_checks // 0) | whole(0; 16))
       and (.yugen.bundler.wallet == null or (.yugen.bundler.wallet as $w | .yugen.bundler.port as $p |
         ($w.port | whole(1024; 65535)) and $w.port != $p
         and ($w.rate_per_s | type == "number" and . > 0 and . <= 100)

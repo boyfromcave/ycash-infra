@@ -96,3 +96,17 @@ for bad in '.yugen.bundler.batch_body_max = 64000001' '.yugen.bundler.batch_max 
   ! yugen_check "$T/b3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
 done
 ok "batch flags: left out at 0, rendered when set, body at most 64000000 bytes (Caddy 64MB)"
+
+# 7. admit first: --admit-first and --proof-checks only when admit_first is set, proof_checks bounded
+jq '.yugen.bundler.proof_checks = 4' "$T/n.json" > "$T/a.json"
+yugen_check "$T/a.json" yb-fast || fail "proof_checks refused"
+[ "$(yg_bundler_opts "$T/a.json")" = '' ] || fail "proof_checks without admit_first rendered"
+jq '.yugen.bundler.admit_first = true | .yugen.bundler.proof_checks = 4' "$T/n.json" > "$T/a.json"
+yugen_check "$T/a.json" yb-fast || fail "admit_first refused"
+o=$(yg_bundler_opts "$T/a.json")
+[ "$o" = ', "--admit-first", "1", "--proof-checks", "4"' ] || fail "admit first: $o"
+for bad in '.yugen.bundler.proof_checks = 17' '.yugen.bundler.admit_first = "yes"'; do
+  jq "$bad" "$T/n.json" > "$T/a3.json"
+  ! yugen_check "$T/a3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
+done
+ok "admit first: flags rendered only with admit_first, proof_checks at most 16"
