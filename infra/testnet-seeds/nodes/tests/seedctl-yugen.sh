@@ -76,15 +76,15 @@ for bad in '.port = 18240' '.submit_cost = 31' '.rate_per_s = 0' '.pending = 0' 
 done
 ok "bad wallet values refused"
 
-# 5. the bundle size bound: max_bundle and min_deliver_transfers up to 128 (the 100-transfer bundle test)
+# 5. the bundle size bound: max_bundle and min_deliver_transfers up to 4096 (yugen-bundlerd's default)
 conf "$T/m.json" "$W"
-jq '.yugen.bundler.max_bundle = 128 | .yugen.bundler.min_deliver_transfers = 100' "$T/m.json" > "$T/m2.json"
-yugen_check "$T/m2.json" yb-fast || fail "max_bundle 128 with min_deliver_transfers 100 refused"
-for bad in '.yugen.bundler.max_bundle = 129' '.yugen.bundler.min_deliver_transfers = 129' '.yugen.bundler.sub_leaves = 65'; do
+jq '.yugen.bundler.max_bundle = 1500 | .yugen.bundler.min_deliver_transfers = 100' "$T/m.json" > "$T/m2.json"
+yugen_check "$T/m2.json" yb-fast || fail "max_bundle 1500 with min_deliver_transfers 100 refused"
+for bad in '.yugen.bundler.max_bundle = 4097' '.yugen.bundler.min_deliver_transfers = 4097' '.yugen.bundler.sub_leaves = 65'; do
   jq "$bad" "$T/m.json" > "$T/m3.json"
   ! yugen_check "$T/m3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
 done
-ok "max_bundle and min_deliver_transfers up to 128; sub_leaves still at most 64"
+ok "max_bundle and min_deliver_transfers up to 4096; sub_leaves still at most 64"
 
 # 6. the batch flags (submittransfers): left out at 0, rendered when set, bounded
 jq '.yugen.bundler.batch_checks = 6 | .yugen.bundler.batch_body_max = 64000000' "$T/n.json" > "$T/b.json"
@@ -110,3 +110,18 @@ for bad in '.yugen.bundler.proof_checks = 17' '.yugen.bundler.admit_first = "yes
   ! yugen_check "$T/a3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
 done
 ok "admit first: flags rendered only with admit_first, proof_checks at most 16"
+
+# 8. the planner and the persistent verifier: left out when unset, rendered when set, bounded
+jq '.yugen.bundler.b2serve = true | .yugen.bundler.deadline_cut = true | .yugen.bundler.block_interval_ms = 75000 | .yugen.bundler.deliver_margin_ms = 60000 | .yugen.bundler.cap_flight_max = 4' "$T/n.json" > "$T/p.json"
+yugen_check "$T/p.json" yb-fast || fail "planner flags refused"
+o=$(yg_bundler_opts "$T/p.json")
+[ "$o" = ', "--b2serve", "1", "--block-interval-ms", "75000", "--deliver-margin-ms", "60000", "--cap-flight-max", "4"' ] || fail "planner flags: $o"
+jq '.yugen.bundler.b2serve = false | .yugen.bundler.deadline_cut = false' "$T/n.json" > "$T/p.json"
+yugen_check "$T/p.json" yb-fast || fail "planner flags off refused"
+o=$(yg_bundler_opts "$T/p.json")
+[ "$o" = ', "--b2serve", "0", "--no-deadline-cut"' ] || fail "planner flags off: $o"
+for bad in '.yugen.bundler.b2serve = "yes"' '.yugen.bundler.deadline_cut = 1' '.yugen.bundler.block_interval_ms = 999' '.yugen.bundler.deliver_margin_ms = -1' '.yugen.bundler.cap_flight_max = 65'; do
+  jq "$bad" "$T/n.json" > "$T/p3.json"
+  ! yugen_check "$T/p3.json" yb-fast 2>/dev/null || fail "accepted: $bad"
+done
+ok "planner and verifier flags: left out when unset, rendered when set, bounded"
