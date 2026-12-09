@@ -1052,7 +1052,12 @@ network's `yugen` does three things on its host (files/seedctl-yugen):
   each, 10 GB for a root). `min_deliver_transfers` (default 1) holds a bundle back until it carries
   that many transfers, and `predict_a_ms` / `predict_b_internal_ms` / `predict_b_top_ms` size the
   task leases for the provers in use (0: the bundler's defaults, a fast card's; with slower provers
-  every lease expires before its proof arrives and no bundle is finished). `activation_height` is the release's Yugen height (0 is refused, so a
+  every lease expires before its proof arrives and no bundle is finished). With a yugen-bundlerd
+  that has them (yugen-bundler `docs/persistent-verifier.md`, `docs/planner-deadline.md`), `b2serve`
+  (true: persistent `b2verify serve` workers, about 10 GB each for their whole life; false: one
+  process a check), `deadline_cut` (false: `--no-deadline-cut`), `block_interval_ms`,
+  `deliver_margin_ms` and `cap_flight_max` are passed through; unset (null or 0), the flag is left
+  out and the bundler's own default applies. `activation_height` is the release's Yugen height (0 is refused, so a
   placeholder never plans); `--network 1` (testnet). The node keeps no wallet, unless it is a shared
   node (`rpc_serve`, "Shared nodes"), whose wallet an x402 host on it uses.
   `wallet` (default none; `wallet = {}` for the defaults) opens the bundler to every wallet without
