@@ -35,6 +35,26 @@ cover the merge's fee (5,000 zat per input and per Sapling output), the cycle do
 nothing. It sweeps nothing on any chain but the testnet profile it is set to. Empty `SWEEP_FROM`
 (the default) = off.
 
+**Sapling withdraw-only (testnet mode).** From a network's Sapling withdraw-only height (ycashd
+`doc/yugen-node.md`, "Sapling withdraw-only") no transaction may add value to Sapling. The faucet
+reads `getblockchaininfo.saplingWithdrawOnly.nextblock` at every payment and sweep (no height is
+written here; a network without the height has no such field and nothing changes), and once it is
+`true`:
+
+- the sweep stops (a merge into Sapling is a deposit): `payTo`'s coins stay where they are;
+- a transparent or post-quantum recipient is paid from `SWEEP_FROM`'s coins (`z_sendmany` from that
+  address, `SWEEP_MIN_CONF` deep as the sweep takes them, `AllowFullyTransparent`, transparent change)
+  when they cover the payment, else from the Sapling address (a withdrawal, still valid);
+- a Sapling recipient is paid from the Sapling address only (Sapling to Sapling stays valid) while it
+  covers the payment; when it does not, the request gets HTTP 409 with a plain-language reason that
+  offers a post-quantum (`tqf…`) or transparent address instead (the visitor's limits are not used up);
+- nothing is shielded into Sapling (`z_shieldcoinbase` would be refused);
+- `/info` carries `saplingWithdrawOnly` (`height`, `active`) and `saplingAvailable`, the page says so,
+  and `/metrics` adds `faucet_sapling_withdraw_only` and `faucet_transparent_balance_zat`.
+
+To top the faucet up from then on, send to a `SWEEP_FROM` address (or Sapling to Sapling into its
+Sapling address): a transparent or post-quantum wallet can no longer fund a Sapling address.
+
 The testnet mode pays testnet YEC only, never YED (users mint YED themselves). Its limits live in
 memory, so the chart runs one replica; a restart forgets the per-IP and per-address windows, which the
 daily cap still bounds. Its metrics (`faucet_balance_zat`, `faucet_paid_zat_total`,

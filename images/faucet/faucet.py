@@ -9,7 +9,12 @@ lightwallet chart renders it only when regtest.faucet.enabled. Its routes are li
 testnet: the public faucet of one Ycash testnet (charts/ycash-testnet faucet.enabled; workspace
 testnet plan §6.2). It pays a fixed amount of testnet YEC from the Sapling address of its own wallet
 node (restored from a recovery phrase the operator mounts as a Secret; this process never sees the
-phrase) and nothing else: no mining, no reorg, no node address, no free amounts. Per-IP and
+phrase) and nothing else: no mining, no reorg, no node address, no free amounts. From the node's
+Sapling withdraw-only height (getblockchaininfo.saplingWithdrawOnly.nextblock; no value may enter
+Sapling) it no longer sweeps or shields into Sapling: a transparent or post-quantum recipient is paid
+from the SWEEP_FROM coins first, then from the Sapling address; a Sapling recipient only from the
+Sapling address (Sapling to Sapling stays valid), and when that is short it is refused in plain words
+with a post-quantum (tqf…) or transparent address offered instead. Per-IP and
 per-address windows, a daily cap, one payment at a time, and an optional proof-of-work challenge
 limit it; the node must report chain "test" (and FAUCET_PROFILE, when set) or nothing is paid. The
 routes are in testnet_route() below.
@@ -120,11 +125,16 @@ _auth = base64.b64encode(f"{RPC_USER}:{RPC_PASSWORD}".encode()).decode()
 _lock = threading.Lock()          # one acting request at a time, and the rate limit's clock
 _last_act = 0.0
 _counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0}
-_probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0}
+_probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0,
+          "sapling_closed": 0, "sapling_wo_height": None, "t_balance": None}
 
 
 class RpcError(RuntimeError):
     pass
+
+
+class Refused(RuntimeError):
+    """A request the faucet answers with its own plain-language reason (HTTP 409), not a node error."""
 
 
 def rpc(method, *params, timeout=120):
@@ -238,6 +248,8 @@ def probe():
             check_chain()
             _probe["chain_ok"] = 1
             _probe["balance"] = round(float(rpc("z_getbalance", source_address(), 1, timeout=30)) * 1e8)
+            if sapling_closed() and SWEEP_FROM:
+                _probe["t_balance"] = transparent_balance(SWEEP_MIN_CONF)
     except Exception as e:  # noqa: BLE001
         if MODE == "testnet":
             _probe["chain_ok"] = 0
@@ -398,7 +410,25 @@ def check_chain():
         raise RpcError(f"the node reports chain {info.get('chain')!r}, not test: refusing to pay")
     if FAUCET_PROFILE and info.get("testnetprofile") != FAUCET_PROFILE:
         raise RpcError(f"the node is on testnet profile {info.get('testnetprofile')!r}, not {FAUCET_PROFILE!r}: refusing to pay")
+    # Sapling withdraw-only (ycashd doc/yugen-node.md): present only where the network has the height;
+    # nextblock = the next block is at or above it, so nothing may add value to Sapling any more
+    wo = info.get("saplingWithdrawOnly") or {}
+    closed = 1 if wo.get("nextblock") else 0
+    if closed and not _probe["sapling_closed"]:
+        log(f"Sapling is withdraw-only from height {wo.get('height')}: no sweep or shielding into Sapling; "
+            "transparent and post-quantum requests are paid from SWEEP_FROM first, Sapling ones while the Sapling address lasts")
+    _probe["sapling_closed"], _probe["sapling_wo_height"] = closed, wo.get("height")
     return info
+
+
+def sapling_closed():
+    """The next block is at or above the Sapling withdraw-only height (as the last check_chain saw it)."""
+    return bool(_probe["sapling_closed"])
+
+
+def transparent_balance(minconf):
+    """SWEEP_FROM's balance in zat, coins at least minconf deep (the transparent source from withdraw-only on)."""
+    return sum(round(float(rpc("z_getbalance", a, minconf, timeout=30)) * 1e8) for a in SWEEP_FROM)
 
 
 def source_address():
@@ -467,6 +497,10 @@ def maybe_sweep(now=None):
     try:
         _last_sweep = now
         check_chain()
+        if sapling_closed():
+            # a merge into Sapling is a deposit, refused from the withdraw-only height: payTo's coins stay
+            # where they are and pay transparent and post-quantum requests directly (testnet_pay)
+            return None
         ripe, total, hold = sweep_plan()
         if not ripe or total < SWEEP_MIN_ZAT or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
             return None
@@ -491,17 +525,43 @@ def maybe_sweep(now=None):
         _lock.release()
 
 
+SAPLING_CLOSED_MESSAGE = (
+    "This faucet cannot pay Sapling addresses (ytestsapling1…) any more: from block {height} this test "
+    "network accepts no new coins into Sapling, and the faucet's Sapling coins have run out. Please paste a "
+    "post-quantum address (tqf…) or a transparent address from your wallet instead.")
+
+
+def _pay_from(src, addr, kind, yec, minconf, policy):
+    r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], minconf, None, policy)
+    txid = wait_opid(r if isinstance(r, str) else r.get("opid"))
+    log(f"paid {yec} YEC ({kind}) from {src} in {txid}")
+    return txid
+
+
 def testnet_pay(addr, kind, zat):
-    """z_sendmany from the faucet's Sapling address; shields the wallet's coinbase first when short."""
+    """z_sendmany from the faucet's Sapling address; shields the wallet's coinbase first when short.
+    From the Sapling withdraw-only height nothing is shielded or swept into Sapling: a transparent or
+    post-quantum recipient is paid from SWEEP_FROM's coins (SWEEP_MIN_CONF deep, as the sweep takes
+    them; transparent change) when they cover it, else from the Sapling address; a Sapling recipient
+    only from the Sapling address (vb > 0: a withdrawal, valid), refused in plain words when short."""
     src = source_address()
     yec = zat / 1e8
-    ensure_private(src, yec + 0.001)
+    need = yec + 0.001
     # a post-quantum recipient is a transparent (TX_PQPKH) output, revealed like a t-address
     policy = "FullPrivacy" if kind == "sapling" else "AllowRevealedRecipients"
-    r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], 1, None, policy)
-    txid = wait_opid(r if isinstance(r, str) else r.get("opid"))
-    log(f"paid {yec} YEC ({kind}) in {txid}")
-    return txid
+    if not sapling_closed():
+        ensure_private(src, need)
+        return _pay_from(src, addr, kind, yec, 1, policy)
+    if kind != "sapling":
+        for t in SWEEP_FROM:
+            if float(rpc("z_getbalance", t, SWEEP_MIN_CONF, timeout=30)) >= need:
+                return _pay_from(t, addr, kind, yec, SWEEP_MIN_CONF, "AllowFullyTransparent")
+    if private_balance(src) >= need:
+        return _pay_from(src, addr, kind, yec, 1, policy)
+    if kind == "sapling":
+        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
+    raise RpcError("short: the Sapling address and SWEEP_FROM cannot cover a payment (Sapling is withdraw-only: "
+                   "fund the faucet Sapling to Sapling, or to a SWEEP_FROM address)")
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -558,6 +618,9 @@ class H(http.server.BaseHTTPRequestHandler):
             except (ValueError, KeyError) as e:
                 _counters["errors"] += 1
                 return self._send(400, f"{e}")
+            except Refused as e:
+                _counters["limited"] += 1
+                return self._send(409, f"{e}")
             except Exception as e:  # noqa: BLE001
                 # the node's error stays in the log; the caller gets a generic answer
                 _counters["errors"] += 1
@@ -653,9 +716,12 @@ class H(http.server.BaseHTTPRequestHandler):
                       "# TYPE faucet_paid_zat_24h gauge", f"faucet_paid_zat_24h {_cap.total(now)}",
                       "# TYPE faucet_daily_cap_zat gauge", f"faucet_daily_cap_zat {DAILY_CAP_ZAT}",
                       "# TYPE faucet_amount_zat gauge", f"faucet_amount_zat {AMOUNT_ZAT}",
-                      "# TYPE faucet_swept_zat_total counter", f"faucet_swept_zat_total {_swept_total}"]
+                      "# TYPE faucet_swept_zat_total counter", f"faucet_swept_zat_total {_swept_total}",
+                      "# TYPE faucet_sapling_withdraw_only gauge", f"faucet_sapling_withdraw_only {_probe['sapling_closed']}"]
             if _probe["balance"] is not None:
                 lines += ["# TYPE faucet_balance_zat gauge", f"faucet_balance_zat {_probe['balance']}"]
+            if _probe["sapling_closed"] and _probe["t_balance"] is not None:
+                lines += ["# TYPE faucet_transparent_balance_zat gauge", f"faucet_transparent_balance_zat {_probe['t_balance']}"]
         return self._send(200, "\n".join(lines) + "\n", "text/plain; version=0.0.4")
 
     def testnet_route(self, path, q):
@@ -675,11 +741,16 @@ class H(http.server.BaseHTTPRequestHandler):
         if path == "/info":
             if _probe["height"] is None:
                 probe()
+            sapling_ok = (_probe["balance"] or 0) >= AMOUNT_ZAT
+            any_ok = sapling_ok or (bool(_probe["sapling_closed"]) and (_probe["t_balance"] or 0) >= AMOUNT_ZAT)
             return self._json(200, {"mode": "testnet", "network": NETWORK_NAME, "tip": _probe["height"],
                                     "amountZat": AMOUNT_ZAT, "powBits": POW_BITS,
                                     "perIp": {"limit": PER_IP_LIMIT, "windowSeconds": PER_IP_WINDOW},
                                     "perAddress": {"limit": PER_ADDR_LIMIT, "windowSeconds": PER_ADDR_WINDOW},
-                                    "available": bool(_probe["chain_ok"]) and (_probe["balance"] or 0) >= AMOUNT_ZAT,
+                                    "available": bool(_probe["chain_ok"]) and any_ok,
+                                    "saplingAvailable": bool(_probe["chain_ok"]) and sapling_ok,
+                                    "saplingWithdrawOnly": {"height": _probe["sapling_wo_height"],
+                                                            "active": bool(_probe["sapling_closed"])},
                                     "params": PARAMS_ENABLED})
         if path == "/challenge":
             return self._json(200, {"challenge": new_challenge() if POW_BITS > 0 else "", "bits": POW_BITS})

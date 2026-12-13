@@ -45,6 +45,8 @@ class Node:
     def __init__(self):
         self.chain = "test"
         self.profile = "fast"
+        self.withdraw_only = None          # getblockchaininfo.saplingWithdrawOnly, when the network has the height
+        self.balances = {}                 # z_getbalance per address (default 50 YEC)
         self.calls = []
         # payTo's coins (listunspent): one 50 YEC payment, 3 deep
         self.utxos = [{"txid": "aa" * 32, "vout": 0, "address": TADDR, "amount": 50.0, "amountZat": 5000000000,
@@ -59,9 +61,10 @@ class Node:
                 res = {
                     "getblockcount": 600000,
                     "getrawmempool": [],
-                    "getblockchaininfo": {"chain": node.chain, "testnetprofile": node.profile},
+                    "getblockchaininfo": dict({"chain": node.chain, "testnetprofile": node.profile},
+                                              **({"saplingWithdrawOnly": node.withdraw_only} if node.withdraw_only else {})),
                     "z_listaddresses": [SOURCE],
-                    "z_getbalance": 50.0,
+                    "z_getbalance": node.balances.get(p[0], 50.0) if m == "z_getbalance" else None,
                     "validateaddress": validate(str(p[0])) if p else None,
                     "z_validateaddress": {"isvalid": str(p[0]).startswith("ytestsapling1"), "address_type": "sapling"} if p else None,
                     "z_sendmany": "opid-1",
@@ -280,6 +283,13 @@ class Sweep(unittest.TestCase):
         (lock, _unlock) = [p for m, p in self.calls if m == "lockunspent"]
         self.assertEqual(sorted(int(c["txid"], 16) for c in lock[1]), list(range(20)))   # the 20 smallest held back
 
+    def test_no_sweep_into_sapling_once_withdraw_only(self):
+        self.coin(1, 10000000, 5)
+        self.F._probe["sapling_closed"] = 1
+        self.assertIsNone(self.F.maybe_sweep())
+        self.assertEqual(self.merges(), [])
+        self.assertNotIn("listunspent", [m for m, _ in self.calls])
+
     def test_unlocks_even_when_the_merge_fails(self):
         self.coin(1, 10000000, 5)
         self.coin(2, 10000000, 1)
@@ -425,6 +435,82 @@ class Testnet(unittest.TestCase):
         self.assertTrue(self.wait_for("z_getbalance"), "no probe")
         time.sleep(0.3)
         self.assertNotIn("z_mergetoaddress", [m for m, _ in self.node.calls])
+
+
+class WithdrawOnly(unittest.TestCase):
+    """From the Sapling withdraw-only height (getblockchaininfo.saplingWithdrawOnly.nextblock)."""
+
+    def setUp(self):
+        self.node = Node()
+        self.node.withdraw_only = {"height": 535072, "nextblock": True}
+
+    def tearDown(self):
+        self.node.srv.shutdown()
+
+    def start(self, **env):
+        f = Faucet(self.node, FAUCET_MODE="testnet", FAUCET_PROFILE="fast", AMOUNT_ZAT=100000000,
+                   SWEEP_FROM=TADDR, SWEEP_SECONDS=0, **env)
+        self.addCleanup(f.stop)
+        return f
+
+    def test_transparent_and_post_quantum_paid_from_pay_to_no_sweep(self):
+        f = self.start()
+        for i, addr in enumerate((PQ_FALCON, TADDR + "x")):
+            code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{20 + i}")
+            self.assertEqual(code, 200, body)
+            src, outs, minconf, _fee, policy = self.node.sends()[i]
+            self.assertEqual((src, outs, minconf, policy),
+                             (TADDR, [{"address": addr, "amount": "1.00000000"}], 2, "AllowFullyTransparent"))
+        time.sleep(0.5)
+        self.assertNotIn("z_mergetoaddress", [m for m, _ in self.node.calls])
+        self.assertNotIn("z_shieldcoinbase", [m for m, _ in self.node.calls])
+        self.assertIn("faucet_sapling_withdraw_only 1", f.get("/metrics")[1])
+
+    def test_sapling_paid_from_sapling_while_it_lasts_then_refused_in_plain_words(self):
+        f = self.start()
+        code, body = f.get(f"/send?addr={ZADDR}", xff="203.0.113.30")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.node.sends()[0][0], SOURCE)
+        self.assertEqual(self.node.sends()[0][4], "FullPrivacy")
+        self.node.balances[SOURCE] = 0.0
+        code, body = f.get(f"/send?addr={ZADDR}2", xff="203.0.113.31")
+        self.assertEqual(code, 409, body)
+        self.assertIn("535072", body)
+        self.assertIn("tqf", body)
+        self.assertEqual(len(self.node.sends()), 1)
+        # the refused visitor may ask again at once, with a post-quantum address
+        code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.31")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.node.sends()[1][0], TADDR)
+
+    def test_post_quantum_falls_back_to_sapling_when_pay_to_is_short(self):
+        self.node.balances[TADDR] = 0.0
+        f = self.start()
+        code, body = f.get(f"/send?addr={PQ_SLH}", xff="203.0.113.40")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.node.sends()[0][0], SOURCE)
+        self.assertEqual(self.node.sends()[0][4], "AllowRevealedRecipients")
+
+    def test_info_reports_withdraw_only(self):
+        self.node.balances[SOURCE] = 0.0
+        f = self.start()
+        info = json.loads(f.get("/info")[1])
+        self.assertEqual(info["saplingWithdrawOnly"], {"height": 535072, "active": True})
+        self.assertFalse(info["saplingAvailable"])
+        self.assertTrue(info["available"])        # payTo's 50 YEC still pays transparent and post-quantum
+
+    def test_height_set_but_not_reached_changes_nothing(self):
+        self.node.withdraw_only = {"height": 535072, "nextblock": False}
+        f = self.start()
+        code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.50")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.node.sends()[0][0], SOURCE)
+        for _ in range(100):
+            if "z_mergetoaddress" in [m for m, _ in self.node.calls]:
+                break
+            time.sleep(0.05)
+        self.assertIn("z_mergetoaddress", [m for m, _ in self.node.calls])
+        self.assertFalse(json.loads(f.get("/info")[1])["saplingWithdrawOnly"]["active"])
 
 
 class Regtest(unittest.TestCase):

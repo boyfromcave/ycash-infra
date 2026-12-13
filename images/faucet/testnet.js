@@ -35,6 +35,15 @@ async function refresh() {
     $("window").textContent = hours(Math.max(info.perIp.windowSeconds, info.perAddress.windowSeconds));
     $("tip").textContent = info.tip ?? "?";
     $("available").textContent = info.available ? "yes" : "not right now (empty, or its node is not ready)";
+    const wo = info.saplingWithdrawOnly;
+    if (wo && wo.active) {
+      // Sapling withdraw-only: from that block no new coins may enter Sapling
+      $("saplingnote").hidden = false;
+      $("saplingnote").textContent = `From block ${wo.height} this network accepts no new coins into Sapling. ` +
+        (info.saplingAvailable ? "The faucet still pays Sapling addresses while its Sapling coins last; " +
+          "a post-quantum (tqf…) or transparent address is the better choice."
+          : "The faucet's Sapling coins have run out: please use a post-quantum (tqf…) or transparent address.");
+    } else { $("saplingnote").hidden = true; }
   } catch (e) { $("tip").textContent = `unreachable (${e.message})`; }
 }
 $("send").onclick = async () => {
