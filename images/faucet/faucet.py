@@ -309,7 +309,27 @@ def probe():
         log(f"probe failed: {e}")
 
 
+def unlock_stale():
+    """At start (testnet): a lock this process set and did not lift (it was stopped mid-payment) outlives
+    it in the node. Unlock the wallet's transparent coins that are locked; nothing else in the faucet's
+    wallet node locks coins."""
+    locked = rpc("listlockunspent", timeout=30)
+    if not locked:
+        return 0
+    mine = {(c["txid"], c["vout"]) for c in rpc("listunspent", 0, 9999999, timeout=30)}
+    stale = [c for c in locked if (c["txid"], c["vout"]) in mine]
+    if stale:
+        rpc("lockunspent", True, stale, timeout=30)
+        log(f"unlocked {len(stale)} coin(s) a previous run left locked")
+    return len(stale)
+
+
 def prober():
+    if MODE == "testnet":
+        try:
+            unlock_stale()
+        except Exception as e:  # noqa: BLE001
+            log(f"could not check for stale locks: {e}")
     while True:
         probe()
         try:
@@ -637,18 +657,29 @@ SAPLING_CLOSED_MESSAGE = (
 
 
 def _pay_from(src, addr, kind, yec, minconf, policy):
-    """z_sendmany and its operation. An RpcError from the call itself means nothing was sent (the caller
-    may fall through on a selection_failure); OpFailed is the operation's end; once the call may have
-    reached the node, anything else (a timeout, the node not answering) is Unsettled."""
-    opid = None
+    """z_sendmany and its operation, on every path (Sapling and transparent). Raises RpcError only when
+    nothing was sent: the call itself refused (an RPC error answer), or the operation was cancelled or its
+    coin selection found too little (OpFailed). Everything else is Unsettled: the call may have reached
+    the node but no answer came; or, once the operation exists, any error while following it (a timeout,
+    an RPC or transport error from z_getoperationstatus) or a failure after the transaction was built
+    (CommitTransaction records it in the wallet before mempool acceptance, so it may be rebroadcast)."""
     try:
         r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], minconf, None, policy)
-        opid = r if isinstance(r, str) else r.get("opid")
-        txid = wait_opid(opid, timeout=OP_TIMEOUT_SECONDS)
     except RpcError:
         raise
-    except Exception as e:  # a transport error while the operation may run
-        raise Unsettled(f"z_sendmany from {src}: {e}", opid) from e
+    except Exception as e:  # a transport error: the node may have taken the call
+        raise Unsettled(f"z_sendmany from {src}: {e}") from e
+    opid = r if isinstance(r, str) else r.get("opid")
+    try:
+        txid = wait_opid(opid, timeout=OP_TIMEOUT_SECONDS)
+    except Unsettled:
+        raise
+    except OpFailed as e:
+        if e.nothing_sent or selection_failure(e):
+            raise
+        raise Unsettled(f"z_sendmany from {src} failed after it was built: {e}", opid) from e
+    except Exception as e:  # RpcError or transport error while the operation may run
+        raise Unsettled(f"z_sendmany from {src}: following {opid}: {e}", opid) from e
     log(f"paid {yec} YEC ({kind}) from {src} in {txid}")
     return txid
 
@@ -700,11 +731,9 @@ def pay_transparent(addr, kind, zat):
             rpc("lockunspent", False, hold, timeout=30)
         try:
             return _pay_from("ANY_TADDR", addr, kind, zat / 1e8, SWEEP_MIN_CONF, "AllowFullyTransparent")
-        except OpFailed as e:
-            if e.nothing_sent or selection_failure(e):
-                log(f"transparent payment not made, paying from Sapling instead: {e}")
-                return None
-            raise Unsettled(f"transparent payment failed after it was built: {e}") from e
+        except OpFailed as e:   # _pay_from raises it only when nothing was sent
+            log(f"transparent payment not made, paying from Sapling instead: {e}")
+            return None
         except Unsettled as e:
             if e.opid is not None or hold:
                 _pending.append({"opid": e.opid, "hold": hold, "since": time.time()})

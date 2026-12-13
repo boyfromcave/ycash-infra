@@ -58,12 +58,16 @@ or sweep sent just before it cannot be mined across it. Once closed:
 - the payment falls back to the Sapling address (a withdrawal, still valid) only when nothing was
   sent: those coins cannot cover it, the node's coin selection reports insufficient funds, or the
   operation was cancelled;
-- any other outcome is **unknown**: an operation that failed after it was built, one that does not
-  finish within `OP_TIMEOUT_SECONDS` (300), or the node not answering while it runs. The request then
+- any other outcome is **unknown**, on every path (Sapling too, before and after the height): an
+  operation that failed after it was built (the node records the transaction in its wallet before the
+  mempool accepts it, so it may still be broadcast), one that does not finish within
+  `OP_TIMEOUT_SECONDS` (300), any RPC or transport error while following it (an HTTP 503 from a full
+  work queue included), or no answer to the call itself. The request then
   gets HTTP 202 (`"status": "unknown"`), counts against every limit as paid (it is never paid
   twice), and `faucet_requests_total{kind="unsettled"}` counts it. While the operation may still run,
   the held-back coins stay locked and no other transparent payment or consolidation is made, until
   the operation is final, the node no longer knows it, or 30 minutes pass;
+- at start the faucet unlocks the wallet coins a previous run left locked (it was stopped mid-payment);
 - a Sapling recipient is paid from the Sapling address only (Sapling to Sapling stays valid). When
   that address cannot cover one payment the request gets HTTP 409, checked before it takes the
   rate-limit slot, with a plain-language reason that offers a post-quantum (`tqf…`/`tqs…`) or

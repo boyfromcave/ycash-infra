@@ -49,6 +49,8 @@ class Node:
         self.balances = {}                 # z_getbalance per address (default 50 YEC)
         self.blocks = 600000               # getblockchaininfo.blocks
         self.any_taddr_op = ("success", None)   # z_sendmany ANY_TADDR's operation: status, error message
+        self.sapling_op = ("success", None)     # z_sendmany from the Sapling address's operation
+        self.status_error = None                # z_getoperationstatus answers with this RPC error
         self.locked = []                   # lockunspent's current set
         self.calls = []
         # payTo's coins (listunspent): one 50 YEC payment, 3 deep
@@ -80,7 +82,10 @@ class Node:
                     "listlockunspent": list(node.locked),
                     "lockunspent": node.lock(p) if m == "lockunspent" else None,
                 }.get(m)
-                body = json.dumps({"result": res, "error": None if m in node.known else {"message": f"{m}?"}, "id": req["id"]}).encode()
+                err = None if m in node.known else {"message": f"{m}?"}
+                if m == "z_getoperationstatus" and node.status_error:
+                    res, err = None, {"message": node.status_error}
+                body = json.dumps({"result": res, "error": err, "id": req["id"]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -97,7 +102,7 @@ class Node:
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/"
 
     def opstatus(self, opid):
-        status, err = self.any_taddr_op if opid == "opid-t" else ("success", None)
+        status, err = self.any_taddr_op if opid == "opid-t" else self.sapling_op
         st = {"id": opid, "status": status}
         if status == "success":
             st["result"] = {"txid": "ab" * 32}
@@ -565,7 +570,27 @@ class TransparentPay(unittest.TestCase):
         self.op = ("failed", "tx too large")
         with self.assertRaises(self.F.Unsettled):
             self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
-        self.assertEqual((self.locked, self.F._pending), ([], []))   # the operation is final: unlocked
+        self.assertTrue(self.locked)                  # held as for a timeout ...
+        self.F.settle_pending()                       # ... until the next check sees the operation final
+        self.assertEqual((self.locked, self.F._pending), ([], []))
+
+    def test_an_rpc_error_while_following_the_operation_is_unsettled(self):
+        rpc = self.F.rpc
+
+        def busy(method, *params, timeout=None):
+            if method == "z_getoperationstatus":
+                raise self.F.RpcError("z_getoperationstatus: HTTP 503")
+            return rpc(method, *params, timeout=timeout)
+        self.F.rpc = busy
+        with self.assertRaises(self.F.Unsettled):
+            self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
+        self.assertTrue(self.locked)
+        self.assertEqual(len(self.F._pending), 1)
+
+    def test_stale_locks_on_wallet_coins_are_lifted_at_start(self):
+        self.locked = [{"txid": f"{2:064x}", "vout": 0}, {"txid": "ff" * 32, "vout": 7}]   # the second: not the wallet's
+        self.assertEqual(self.F.unlock_stale(), 1)
+        self.assertEqual(self.locked, [{"txid": "ff" * 32, "vout": 7}])
 
     def test_d4_fee_bound(self):
         self.assertEqual(self.F.transparent_fee(1), 1500)      # PQ payee 44 + change 34 bytes = 3 actions
@@ -675,6 +700,32 @@ class WithdrawOnly(unittest.TestCase):
         self.assertEqual([s[0] for s in self.node.sends()], ["ANY_TADDR"])
         self.assertEqual(f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.82")[0], 429)   # the address's window
         self.assertIn('faucet_requests_total{kind="unsettled"} 1', f.get("/metrics")[1])
+
+    def test_an_rpc_error_while_following_is_unknown_on_both_paths(self):
+        f = self.start()
+        self.node.status_error = "HTTP 503: work queue depth exceeded"
+        for i, addr in enumerate((PQ_FALCON, ZADDR)):          # transparent path, then the Sapling path
+            code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{90 + i}")
+            self.assertEqual(code, 202, body)
+            self.assertEqual(f.get(f"/send?addr={addr}", xff=f"203.0.113.{95 + i}")[0], 429)   # recorded as paid
+        self.assertEqual([s[0] for s in self.node.sends()], ["ANY_TADDR", SOURCE])
+
+    def test_a_sapling_failure_after_build_is_unknown(self):
+        self.node.sapling_op = ("failed", "tx too large")
+        f = self.start()
+        code, body = f.get(f"/send?addr={ZADDR}", xff="203.0.113.99")
+        self.assertEqual(code, 202, body)
+        self.assertEqual(f.get(f"/send?addr={ZADDR}", xff="203.0.113.98")[0], 429)
+
+    def test_before_withdraw_only_a_sapling_failure_after_build_is_unknown_too(self):
+        self.node.withdraw_only = None
+        self.node.sapling_op = ("failed", "tx too large")
+        f = self.start()
+        code, body = f.get(f"/send?addr={TADDR}", xff="203.0.113.97")
+        self.assertEqual(code, 202, body)
+        self.node.sapling_op = ("failed", "Insufficient funds: have 0.5, need 1.0001")
+        code, body = f.get(f"/send?addr={ZADDR}", xff="203.0.113.96")
+        self.assertEqual(code, 503, body)                       # nothing sent: not counted
 
     def test_a_timeout_is_unknown_and_keeps_the_coins_locked(self):
         self.node.utxos = [utxo(1, 300000000), utxo(2, 20000000)]
