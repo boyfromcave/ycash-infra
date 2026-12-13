@@ -11,10 +11,12 @@ testnet plan §6.2). It pays a fixed amount of testnet YEC from the Sapling addr
 node (restored from a recovery phrase the operator mounts as a Secret; this process never sees the
 phrase) and nothing else: no mining, no reorg, no node address, no free amounts. From the node's
 Sapling withdraw-only height (getblockchaininfo.saplingWithdrawOnly.nextblock; no value may enter
-Sapling) it no longer sweeps or shields into Sapling: a transparent or post-quantum recipient is paid
-from the SWEEP_FROM coins first, then from the Sapling address; a Sapling recipient only from the
-Sapling address (Sapling to Sapling stays valid), and when that is short it is refused in plain words
-with a post-quantum (tqf…) or transparent address offered instead. Per-IP and
+Sapling; SAPLING_CLOSE_EARLY_BLOCKS before it) it no longer sweeps or shields into Sapling: a
+transparent or post-quantum recipient is paid from the wallet's transparent coins first (ANY_TADDR,
+the coins chosen as the sweep chooses them, so change anywhere in the wallet is found again), then
+from the Sapling address; a Sapling recipient only from the Sapling address (Sapling to Sapling stays
+valid), and when that cannot cover a payment it is refused in plain words with a post-quantum
+(tqf…/tqs…) or transparent address offered instead. Per-IP and
 per-address windows, a daily cap, one payment at a time, and an optional proof-of-work challenge
 limit it; the node must report chain "test" (and FAUCET_PROFILE, when set) or nothing is paid. The
 routes are in testnet_route() below.
@@ -109,6 +111,16 @@ SWEEP_MAX_INPUTS = 50
 # A bound on the merge's fee, high enough for either -feepolicy: ZIP 317's 5,000 zat per logical action
 # (each input, and the two Sapling outputs the builder pads to). A sweep worth no more is not made.
 SWEEP_FEE_PER_ACTION_ZAT = 5000
+# Sapling withdraw-only (see the module doc): the faucet treats Sapling as closed this many blocks before
+# the node's height, so a shield or sweep it sends just before cannot be mined at or above it.
+SAPLING_CLOSE_EARLY_BLOCKS = int(os.environ.get("SAPLING_CLOSE_EARLY_BLOCKS", "10"))
+# The fee bound of a transparent payment from withdraw-only on: Ycash ZIP 317 (src/zip317.h MARGINAL_FEE
+# 500 per logical action, 2 grace actions) or the default -feepolicy=peroutput's flat 1,000 zat,
+# whichever is higher. A transparent payment has two outputs (the payee and the change).
+TRANSPARENT_FEE_PER_ACTION_ZAT = 500
+TRANSPARENT_MIN_FEE_ZAT = 1000
+# a post-quantum coin (sq…/tq…/rq… then f or s): ANY_TADDR never spends one, so it is not counted
+PQ_COIN_RE = re.compile(r"^[str]q[fs]")
 
 
 def param_path(requested):
@@ -124,7 +136,7 @@ def param_path(requested):
 _auth = base64.b64encode(f"{RPC_USER}:{RPC_PASSWORD}".encode()).decode()
 _lock = threading.Lock()          # one acting request at a time, and the rate limit's clock
 _last_act = 0.0
-_counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0}
+_counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0, "refused": 0}
 _probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0,
           "sapling_closed": 0, "sapling_wo_height": None, "t_balance": None}
 
@@ -135,6 +147,10 @@ class RpcError(RuntimeError):
 
 class Refused(RuntimeError):
     """A request the faucet answers with its own plain-language reason (HTTP 409), not a node error."""
+
+
+class OpFailed(RpcError):
+    """The node ran the operation and it failed: nothing was sent."""
 
 
 def rpc(method, *params, timeout=120):
@@ -160,7 +176,7 @@ def wait_opid(opid, timeout=300):
             if st["status"] == "success":
                 return st["result"]["txid"]
             if st["status"] == "failed":
-                raise RpcError(str(st.get("error")))
+                raise OpFailed(str(st.get("error")))
         time.sleep(1)
     raise RpcError(f"operation {opid} timed out")
 
@@ -248,8 +264,8 @@ def probe():
             check_chain()
             _probe["chain_ok"] = 1
             _probe["balance"] = round(float(rpc("z_getbalance", source_address(), 1, timeout=30)) * 1e8)
-            if sapling_closed() and SWEEP_FROM:
-                _probe["t_balance"] = transparent_balance(SWEEP_MIN_CONF)
+            if sapling_closed():
+                _probe["t_balance"] = transparent_capacity()
     except Exception as e:  # noqa: BLE001
         if MODE == "testnet":
             _probe["chain_ok"] = 0
@@ -413,10 +429,12 @@ def check_chain():
     # Sapling withdraw-only (ycashd doc/yugen-node.md): present only where the network has the height;
     # nextblock = the next block is at or above it, so nothing may add value to Sapling any more
     wo = info.get("saplingWithdrawOnly") or {}
-    closed = 1 if wo.get("nextblock") else 0
+    early = wo.get("height") is not None and info.get("blocks") is not None and \
+        int(info["blocks"]) + 1 >= int(wo["height"]) - SAPLING_CLOSE_EARLY_BLOCKS
+    closed = 1 if (wo.get("nextblock") or early) else 0
     if closed and not _probe["sapling_closed"]:
         log(f"Sapling is withdraw-only from height {wo.get('height')}: no sweep or shielding into Sapling; "
-            "transparent and post-quantum requests are paid from SWEEP_FROM first, Sapling ones while the Sapling address lasts")
+            "transparent and post-quantum requests are paid from the wallet's transparent coins first, Sapling ones while the Sapling address lasts")
     _probe["sapling_closed"], _probe["sapling_wo_height"] = closed, wo.get("height")
     return info
 
@@ -426,9 +444,44 @@ def sapling_closed():
     return bool(_probe["sapling_closed"])
 
 
-def transparent_balance(minconf):
-    """SWEEP_FROM's balance in zat, coins at least minconf deep (the transparent source from withdraw-only on)."""
-    return sum(round(float(rpc("z_getbalance", a, minconf, timeout=30)) * 1e8) for a in SWEEP_FROM)
+def coin_zat(c):
+    return int(c["amountZat"]) if "amountZat" in c else round(float(c["amount"]) * 1e8)
+
+
+def transparent_fee(n_inputs):
+    return max(TRANSPARENT_MIN_FEE_ZAT, TRANSPARENT_FEE_PER_ACTION_ZAT * max(2, n_inputs))
+
+
+def transparent_coins():
+    """The wallet's transparent coins a payment may take, largest first (the sweep's rules: at least
+    SWEEP_MIN_CONF deep, not dust, not coinbase, not locked, not post-quantum, at most SWEEP_MAX_INPUTS),
+    and every other free coin at that depth (to lock around the payment)."""
+    coins = rpc("listunspent", SWEEP_MIN_CONF, 9999999, timeout=30)
+    locked = {(c["txid"], c["vout"]) for c in rpc("listlockunspent", timeout=30)}
+    free = [c for c in coins if (c["txid"], c["vout"]) not in locked and not c.get("generated")
+            and c.get("spendable", True) and not PQ_COIN_RE.match(c.get("address", ""))]
+    ripe = sorted((c for c in free if coin_zat(c) >= SWEEP_DUST_ZAT), key=coin_zat, reverse=True)[:SWEEP_MAX_INPUTS]
+    return ripe, free
+
+
+def transparent_capacity():
+    """The largest payment the transparent coins can make in one transaction, net of its fee bound."""
+    ripe, _ = transparent_coins()
+    return max(0, sum(coin_zat(c) for c in ripe) - transparent_fee(len(ripe)))
+
+
+def transparent_plan(zat):
+    """The fewest of the largest coins that cover zat and the fee bound, and the coins to hold back; None
+    when they cannot."""
+    ripe, free = transparent_coins()
+    take, total = [], 0
+    for c in ripe:
+        take.append(c)
+        total += coin_zat(c)
+        if total >= zat + transparent_fee(len(take)):
+            taken = {(t["txid"], t["vout"]) for t in take}
+            return take, [{"txid": c["txid"], "vout": c["vout"]} for c in free if (c["txid"], c["vout"]) not in taken]
+    return None
 
 
 def source_address():
@@ -526,9 +579,10 @@ def maybe_sweep(now=None):
 
 
 SAPLING_CLOSED_MESSAGE = (
-    "This faucet cannot pay Sapling addresses (ytestsapling1…) any more: from block {height} this test "
-    "network accepts no new coins into Sapling, and the faucet's Sapling coins have run out. Please paste a "
-    "post-quantum address (tqf…) or a transparent address from your wallet instead.")
+    "This faucet cannot pay Sapling addresses (ytestsapling1…) right now: from block {height} this test "
+    "network no longer accepts deposits into Sapling (Sapling to Sapling still works), and the faucet's "
+    "Sapling coins are too low for one more payment. Please paste a post-quantum address (tqf…/tqs…) or a "
+    "transparent address from your wallet instead.")
 
 
 def _pay_from(src, addr, kind, yec, minconf, policy):
@@ -538,12 +592,44 @@ def _pay_from(src, addr, kind, yec, minconf, policy):
     return txid
 
 
+def pay_transparent(addr, kind, zat):
+    """From withdraw-only on: pay a transparent or post-quantum recipient from the wallet's transparent
+    coins (z_sendmany ANY_TADDR, the coins of transparent_plan, the others locked around it; the change
+    goes to a transparent address of the wallet, which ANY_TADDR spends again). None when the coins
+    cannot cover it or the node refuses it (nothing sent), so the caller falls through to Sapling."""
+    plan = transparent_plan(zat)
+    if plan is None:
+        return None
+    _take, hold = plan
+    try:
+        if hold:
+            rpc("lockunspent", False, hold, timeout=30)
+        try:
+            return _pay_from("ANY_TADDR", addr, kind, zat / 1e8, SWEEP_MIN_CONF, "AllowFullyTransparent")
+        except OpFailed as e:
+            log(f"transparent payment failed, paying from Sapling instead: {e}")
+            return None
+    finally:
+        if hold:
+            try:
+                rpc("lockunspent", True, hold, timeout=30)
+            except RpcError as e:
+                log(f"could not unlock {len(hold)} coin(s) held back from a payment: {e}")
+
+
+def check_payable(kind):
+    """From withdraw-only on, before the request takes the rate-limit slot: a Sapling recipient needs the
+    Sapling address to cover one payment, else the plain-language refusal."""
+    if sapling_closed() and kind == "sapling" and private_balance(source_address()) < AMOUNT_ZAT / 1e8 + 0.001:
+        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
+
+
 def testnet_pay(addr, kind, zat):
     """z_sendmany from the faucet's Sapling address; shields the wallet's coinbase first when short.
     From the Sapling withdraw-only height nothing is shielded or swept into Sapling: a transparent or
-    post-quantum recipient is paid from SWEEP_FROM's coins (SWEEP_MIN_CONF deep, as the sweep takes
-    them; transparent change) when they cover it, else from the Sapling address; a Sapling recipient
-    only from the Sapling address (vb > 0: a withdrawal, valid), refused in plain words when short."""
+    post-quantum recipient is paid from the wallet's transparent coins (pay_transparent) when they cover
+    it, else from the Sapling address; a Sapling recipient only from the Sapling address (vb > 0: a
+    withdrawal, valid), refused in plain words when it is too low (check_payable)."""
     src = source_address()
     yec = zat / 1e8
     need = yec + 0.001
@@ -553,15 +639,15 @@ def testnet_pay(addr, kind, zat):
         ensure_private(src, need)
         return _pay_from(src, addr, kind, yec, 1, policy)
     if kind != "sapling":
-        for t in SWEEP_FROM:
-            if float(rpc("z_getbalance", t, SWEEP_MIN_CONF, timeout=30)) >= need:
-                return _pay_from(t, addr, kind, yec, SWEEP_MIN_CONF, "AllowFullyTransparent")
+        txid = pay_transparent(addr, kind, zat)
+        if txid:
+            return txid
     if private_balance(src) >= need:
         return _pay_from(src, addr, kind, yec, 1, policy)
     if kind == "sapling":
         raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
-    raise RpcError("short: the Sapling address and SWEEP_FROM cannot cover a payment (Sapling is withdraw-only: "
-                   "fund the faucet Sapling to Sapling, or to a SWEEP_FROM address)")
+    raise RpcError("short: neither the transparent coins nor the Sapling address can cover a payment (Sapling is "
+                   "withdraw-only: fund the faucet at a transparent address of its wallet, or Sapling to Sapling)")
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -619,7 +705,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 _counters["errors"] += 1
                 return self._send(400, f"{e}")
             except Refused as e:
-                _counters["limited"] += 1
+                _counters["refused"] += 1
                 return self._send(409, f"{e}")
             except Exception as e:  # noqa: BLE001
                 # the node's error stays in the log; the caller gets a generic answer
@@ -721,7 +807,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if _probe["balance"] is not None:
                 lines += ["# TYPE faucet_balance_zat gauge", f"faucet_balance_zat {_probe['balance']}"]
             if _probe["sapling_closed"] and _probe["t_balance"] is not None:
-                lines += ["# TYPE faucet_transparent_balance_zat gauge", f"faucet_transparent_balance_zat {_probe['t_balance']}"]
+                lines += ["# TYPE faucet_transparent_payable_zat gauge", f"faucet_transparent_payable_zat {_probe['t_balance']}"]
         return self._send(200, "\n".join(lines) + "\n", "text/plain; version=0.0.4")
 
     def testnet_route(self, path, q):
@@ -739,9 +825,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if path == "/metrics":
             return self._metrics()
         if path == "/info":
-            if _probe["height"] is None:
+            if _probe["height"] is None or _probe["balance"] is None or (_probe["sapling_closed"] and _probe["t_balance"] is None):
                 probe()
-            sapling_ok = (_probe["balance"] or 0) >= AMOUNT_ZAT
+            sapling_ok = (_probe["balance"] or 0) >= AMOUNT_ZAT + (100000 if _probe["sapling_closed"] else 0)
             any_ok = sapling_ok or (bool(_probe["sapling_closed"]) and (_probe["t_balance"] or 0) >= AMOUNT_ZAT)
             return self._json(200, {"mode": "testnet", "network": NETWORK_NAME, "tip": _probe["height"],
                                     "amountZat": AMOUNT_ZAT, "powBits": POW_BITS,
@@ -789,6 +875,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self._send(429, f"retry in {wait:.0f} s", extra=[("Retry-After", str(int(wait) + 1))])
             check_chain()
             kind = classify(addr)
+            check_payable(kind)
             _last_act = time.time()
             _counters["acts"] += 1
             txid = testnet_pay(addr, kind, AMOUNT_ZAT)

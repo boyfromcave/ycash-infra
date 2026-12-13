@@ -37,23 +37,36 @@ nothing. It sweeps nothing on any chain but the testnet profile it is set to. Em
 
 **Sapling withdraw-only (testnet mode).** From a network's Sapling withdraw-only height (ycashd
 `doc/yugen-node.md`, "Sapling withdraw-only") no transaction may add value to Sapling. The faucet
-reads `getblockchaininfo.saplingWithdrawOnly.nextblock` at every payment and sweep (no height is
-written here; a network without the height has no such field and nothing changes), and once it is
-`true`:
+reads `getblockchaininfo.saplingWithdrawOnly` at every payment and sweep (no height is written here;
+a network without the height has no such field and nothing changes) and treats Sapling as closed
+from `nextblock`, or already `SAPLING_CLOSE_EARLY_BLOCKS` (10) blocks before the height, so a shield
+or sweep sent just before it cannot be mined across it. Once closed:
 
 - the sweep stops (a merge into Sapling is a deposit): `payTo`'s coins stay where they are;
-- a transparent or post-quantum recipient is paid from `SWEEP_FROM`'s coins (`z_sendmany` from that
-  address, `SWEEP_MIN_CONF` deep as the sweep takes them, `AllowFullyTransparent`, transparent change)
-  when they cover the payment, else from the Sapling address (a withdrawal, still valid);
-- a Sapling recipient is paid from the Sapling address only (Sapling to Sapling stays valid) while it
-  covers the payment; when it does not, the request gets HTTP 409 with a plain-language reason that
-  offers a post-quantum (`tqf…`) or transparent address instead (the visitor's limits are not used up);
+- a transparent or post-quantum recipient is paid from the wallet's transparent coins:
+  `z_sendmany ANY_TADDR` (`AllowFullyTransparent`, `SWEEP_MIN_CONF` deep), with the coins chosen as
+  the sweep chooses them (no dust below `SWEEP_DUST_ZAT`, no coinbase, at most `SWEEP_MAX_INPUTS`,
+  the largest first, enough to cover the payment and a fee bound of 500 zat per logical action, at
+  least 1,000 zat) and every other coin at that depth locked (`lockunspent`) around the send. The
+  change goes to a fresh transparent address of the wallet (ycashd without `-sendchangeback`), and
+  `ANY_TADDR` spends it again, so nothing is stranded and no node option is needed. When the coins
+  cannot cover the payment, or the node fails the operation, it is paid from the Sapling address
+  instead (a withdrawal, still valid);
+- a Sapling recipient is paid from the Sapling address only (Sapling to Sapling stays valid). When
+  that address cannot cover one payment the request gets HTTP 409, checked before it takes the
+  rate-limit slot, with a plain-language reason that offers a post-quantum (`tqf…`/`tqs…`) or
+  transparent address instead. The visitor's limits are not used up, and
+  `faucet_requests_total{kind="refused"}` counts it;
 - nothing is shielded into Sapling (`z_shieldcoinbase` would be refused);
-- `/info` carries `saplingWithdrawOnly` (`height`, `active`) and `saplingAvailable`, the page says so,
-  and `/metrics` adds `faucet_sapling_withdraw_only` and `faucet_transparent_balance_zat`.
+- `/info` carries `saplingWithdrawOnly` (`height`, `active`) and `saplingAvailable`; `available`
+  also counts what the transparent coins can pay in one transaction (the same rule, net of the fee
+  bound). The page says so, and `/metrics` adds `faucet_sapling_withdraw_only` and
+  `faucet_transparent_payable_zat`.
 
-To top the faucet up from then on, send to a `SWEEP_FROM` address (or Sapling to Sapling into its
-Sapling address): a transparent or post-quantum wallet can no longer fund a Sapling address.
+To top the faucet up from then on, send to a transparent address of its wallet (`payTo`), or Sapling
+to Sapling into its Sapling address: a transparent or post-quantum wallet can no longer fund a
+Sapling address. Many small `payTo` coins (one per x402 payment) are not merged any more; while 50
+of them cannot cover one payment, transparent and post-quantum requests are paid from Sapling.
 
 The testnet mode pays testnet YEC only, never YED (users mint YED themselves). Its limits live in
 memory, so the chart runs one replica; a restart forgets the per-IP and per-address windows, which the

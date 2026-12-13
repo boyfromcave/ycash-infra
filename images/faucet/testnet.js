@@ -39,10 +39,11 @@ async function refresh() {
     if (wo && wo.active) {
       // Sapling withdraw-only: from that block no new coins may enter Sapling
       $("saplingnote").hidden = false;
-      $("saplingnote").textContent = `From block ${wo.height} this network accepts no new coins into Sapling. ` +
+      $("saplingnote").textContent = `From block ${wo.height} this network no longer accepts deposits into Sapling ` +
+        "(Sapling to Sapling still works). " +
         (info.saplingAvailable ? "The faucet still pays Sapling addresses while its Sapling coins last; " +
-          "a post-quantum (tqf…) or transparent address is the better choice."
-          : "The faucet's Sapling coins have run out: please use a post-quantum (tqf…) or transparent address.");
+          "a post-quantum (tqf…/tqs…) or transparent address is the better choice."
+          : "The faucet's Sapling coins are too low for a Sapling payment: please use a post-quantum (tqf…/tqs…) or transparent address.");
     } else { $("saplingnote").hidden = true; }
   } catch (e) { $("tip").textContent = `unreachable (${e.message})`; }
 }
@@ -59,7 +60,8 @@ $("send").onclick = async () => {
       const nonce = await solve(c.challenge, c.bits);
       q += `&challenge=${encodeURIComponent(c.challenge)}&nonce=${nonce}`;
     }
-    out.textContent = "sending… (up to a few minutes when the faucet has to shield new funds first)";
+    out.textContent = info && info.saplingWithdrawOnly && info.saplingWithdrawOnly.active
+      ? "sending…" : "sending… (up to a few minutes when the faucet has to shield new funds first)";
     const r = JSON.parse(await get(q));
     out.className = "out ok";
     out.textContent = `sent ${r.amountZat / 1e8} testnet YEC (${r.kind}) in transaction ${r.txid}. It confirms with the next block (about 75 s).`;
