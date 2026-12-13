@@ -4,7 +4,7 @@ name: ci
 # older run, integration-branch pushes always finish.
 on:
   push:
-    branches: [upgrade/vault, upgrade/yugen]
+    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
     paths-ignore: &docs ['**.md', 'docs/**']
   pull_request:
     paths-ignore: *docs

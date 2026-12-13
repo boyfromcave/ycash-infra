@@ -39,7 +39,7 @@ data:
     regtest = true
 
     [network.network.params.activation_heights]
-    {{- range $nu := list "Overwinter" "Sapling" "Ycash" "Blossom" "Heartwood" "Canopy" "Vault" }}
+    {{- range $nu := list "Overwinter" "Sapling" "Ycash" "Blossom" "Heartwood" "Canopy" "PQReady" "Vault" }}
     {{- with index $heights $nu }}
     {{ $nu }} = {{ int . }}
     {{- end }}
