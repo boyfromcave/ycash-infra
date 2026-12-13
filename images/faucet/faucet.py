@@ -114,11 +114,21 @@ SWEEP_FEE_PER_ACTION_ZAT = 5000
 # Sapling withdraw-only (see the module doc): the faucet treats Sapling as closed this many blocks before
 # the node's height, so a shield or sweep it sends just before cannot be mined at or above it.
 SAPLING_CLOSE_EARLY_BLOCKS = int(os.environ.get("SAPLING_CLOSE_EARLY_BLOCKS", "10"))
-# The fee bound of a transparent payment from withdraw-only on: Ycash ZIP 317 (src/zip317.h MARGINAL_FEE
-# 500 per logical action, 2 grace actions) or the default -feepolicy=peroutput's flat 1,000 zat,
-# whichever is higher. A transparent payment has two outputs (the payee and the change).
+# The fee bound of a transparent payment from withdraw-only on, an upper bound under either -feepolicy:
+# Ycash ZIP 317 (src/zip317.h MARGINAL_FEE 500 per logical action, 2 grace actions; transparent actions
+# are max(input bytes / 150, output bytes / 34), rounded up) is 500 x max(3, inputs), since the outputs
+# are a post-quantum payee (44 bytes) and P2PKH change (34 bytes) = 78 bytes = 3 actions and a P2PKH input
+# is one; the default peroutput policy charges a flat 1,000 zat, which is lower.
 TRANSPARENT_FEE_PER_ACTION_ZAT = 500
-TRANSPARENT_MIN_FEE_ZAT = 1000
+TRANSPARENT_OUTPUT_ACTIONS = 3
+# From withdraw-only on the sweep consolidates instead (t to t into the first SWEEP_FROM address): only
+# when at least this many coins below one payment are ripe, so the coins one payment can take grow.
+CONSOLIDATE_MIN_COINS = int(os.environ.get("CONSOLIDATE_MIN_COINS", "10"))
+# How long a payment's operation is waited for; after that its outcome is unknown (see Unsettled).
+OP_TIMEOUT_SECONDS = float(os.environ.get("OP_TIMEOUT_SECONDS", "300"))
+# A held-back coin set whose operation's outcome was unknown is unlocked once the operation is final, the
+# node no longer knows it, or after this long.
+PENDING_UNLOCK_SECONDS = 1800
 # a post-quantum coin (sq…/tq…/rq… then f or s): ANY_TADDR never spends one, so it is not counted
 PQ_COIN_RE = re.compile(r"^[str]q[fs]")
 
@@ -136,7 +146,7 @@ def param_path(requested):
 _auth = base64.b64encode(f"{RPC_USER}:{RPC_PASSWORD}".encode()).decode()
 _lock = threading.Lock()          # one acting request at a time, and the rate limit's clock
 _last_act = 0.0
-_counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0, "refused": 0}
+_counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0, "refused": 0, "unsettled": 0}
 _probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0,
           "sapling_closed": 0, "sapling_wo_height": None, "t_balance": None}
 
@@ -150,7 +160,31 @@ class Refused(RuntimeError):
 
 
 class OpFailed(RpcError):
-    """The node ran the operation and it failed: nothing was sent."""
+    """The node's operation ended failed (or cancelled: nothing_sent). A failure after the transaction was
+    built (a commit failure) may still have recorded it, so only a cancel or a coin-selection failure
+    (selection_failure) means nothing was sent."""
+
+    def __init__(self, msg, nothing_sent=False):
+        super().__init__(msg)
+        self.nothing_sent = nothing_sent
+
+
+class Unsettled(RpcError):
+    """A payment whose outcome is not known (the operation timed out, the node stopped answering while it
+    ran, or it failed after building): it is counted as paid against the limits, never retried."""
+
+    def __init__(self, msg, opid=None):
+        super().__init__(msg)
+        self.opid = opid
+
+
+SELECTION_FAILURE_RE = re.compile(r"\bInsufficient\b[^.]*\bfunds\b")
+
+
+def selection_failure(e):
+    """The node's coin selection found too little (InvalidFunds: "Insufficient funds: have …" or
+    "Insufficient transparent funds …"): nothing was built, nothing sent."""
+    return bool(SELECTION_FAILURE_RE.search(str(e)))
 
 
 def rpc(method, *params, timeout=120):
@@ -177,8 +211,10 @@ def wait_opid(opid, timeout=300):
                 return st["result"]["txid"]
             if st["status"] == "failed":
                 raise OpFailed(str(st.get("error")))
+            if st["status"] == "cancelled":
+                raise OpFailed(f"operation {opid} cancelled", nothing_sent=True)
         time.sleep(1)
-    raise RpcError(f"operation {opid} timed out")
+    raise Unsettled(f"operation {opid} timed out", opid)
 
 
 def node_zaddr():
@@ -276,6 +312,10 @@ def probe():
 def prober():
     while True:
         probe()
+        try:
+            settle_pending()
+        except Exception as e:  # noqa: BLE001
+            log(f"settling held-back coins failed: {e}")
         try:
             maybe_sweep()
         except Exception as e:  # noqa: BLE001
@@ -449,7 +489,7 @@ def coin_zat(c):
 
 
 def transparent_fee(n_inputs):
-    return max(TRANSPARENT_MIN_FEE_ZAT, TRANSPARENT_FEE_PER_ACTION_ZAT * max(2, n_inputs))
+    return TRANSPARENT_FEE_PER_ACTION_ZAT * max(TRANSPARENT_OUTPUT_ACTIONS, n_inputs)
 
 
 def transparent_coins():
@@ -516,10 +556,11 @@ def classify(addr):
     raise ValueError(f"not a transparent, post-quantum or Sapling address of {NETWORK_NAME}")
 
 
-def sweep_plan():
+def sweep_plan(below_zat=None):
     """The coins of SWEEP_FROM a sweep takes (at least SWEEP_MIN_CONF deep, not dust, not coinbase, not
-    locked by anyone, the largest SWEEP_MAX_INPUTS), and the others it must keep the merge from taking
-    (z_mergetoaddress takes every unlocked coin of an address, so they are locked around it)."""
+    locked by anyone, below below_zat when given, the largest SWEEP_MAX_INPUTS), and the others it must
+    keep the merge from taking (z_mergetoaddress takes every unlocked coin of an address, so they are
+    locked around it)."""
     coins = rpc("listunspent", 0, 9999999, SWEEP_FROM, timeout=30)
     locked = {(c["txid"], c["vout"]) for c in rpc("listlockunspent", timeout=30)}
 
@@ -528,7 +569,8 @@ def sweep_plan():
 
     free = [c for c in coins if (c["txid"], c["vout"]) not in locked and not c.get("generated")]
     ripe = sorted((c for c in free if c.get("spendable", True) and int(c.get("confirmations", 0)) >= SWEEP_MIN_CONF
-                   and zat(c) >= SWEEP_DUST_ZAT), key=zat, reverse=True)[:SWEEP_MAX_INPUTS]
+                   and zat(c) >= SWEEP_DUST_ZAT and (below_zat is None or zat(c) < below_zat)),
+                  key=zat, reverse=True)[:SWEEP_MAX_INPUTS]
     taken = {(c["txid"], c["vout"]) for c in ripe}
     hold = [{"txid": c["txid"], "vout": c["vout"]} for c in free if (c["txid"], c["vout"]) not in taken]
     return ripe, sum(zat(c) for c in ripe), hold
@@ -551,28 +593,37 @@ def maybe_sweep(now=None):
         _last_sweep = now
         check_chain()
         if sapling_closed():
-            # a merge into Sapling is a deposit, refused from the withdraw-only height: payTo's coins stay
-            # where they are and pay transparent and post-quantum requests directly (testnet_pay)
-            return None
-        ripe, total, hold = sweep_plan()
-        if not ripe or total < SWEEP_MIN_ZAT or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
-            return None
+            # a merge into Sapling is a deposit, refused from the withdraw-only height. Instead the small
+            # payTo coins (each below one payment) are consolidated t to t into the first SWEEP_FROM address,
+            # so that pay_transparent's 50 inputs cover a payment; payTo's coins otherwise stay where they are
+            if _pending:
+                return None
+            ripe, total, hold = sweep_plan(below_zat=AMOUNT_ZAT)
+            if len(ripe) < max(2, CONSOLIDATE_MIN_COINS) or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
+                return None
+            dest, policy, what = SWEEP_FROM[0], "AllowFullyTransparent", "consolidated"
+        else:
+            ripe, total, hold = sweep_plan()
+            if not ripe or total < SWEEP_MIN_ZAT or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
+                return None
+            dest, policy, what = source_address(), "AllowRevealedSenders", "swept"
         # the coins the sweep must not take (too young, dust, beyond the limit) are locked for the
         # merge and unlocked after it; coins someone else locked are left as they are
         try:
             if hold:
                 rpc("lockunspent", False, hold, timeout=30)
-            r = rpc("z_mergetoaddress", SWEEP_FROM, source_address(), None, len(ripe), 0, "", "AllowRevealedSenders", timeout=60)
+            r = rpc("z_mergetoaddress", SWEEP_FROM, dest, None, len(ripe), 0, "", policy, timeout=60)
             txid = wait_opid(r["opid"])
         finally:
             if hold:
                 try:
                     rpc("lockunspent", True, hold, timeout=30)
-                except RpcError as e:
+                except Exception as e:  # noqa: BLE001
                     log(f"sweep: could not unlock {len(hold)} coin(s) it held back: {e}")
         zat = round(float(r.get("mergingTransparentValue", 0)) * 1e8)
-        _swept_total += zat
-        log(f"swept {zat / 1e8:.8f} YEC ({r.get('mergingUTXOs', len(ripe))} coins) from {', '.join(SWEEP_FROM)} into the faucet in {txid}")
+        if what == "swept":
+            _swept_total += zat
+        log(f"{what} {zat / 1e8:.8f} YEC ({r.get('mergingUTXOs', len(ripe))} coins) from {', '.join(SWEEP_FROM)} into {dest} in {txid}")
         return txid
     finally:
         _lock.release()
@@ -586,35 +637,87 @@ SAPLING_CLOSED_MESSAGE = (
 
 
 def _pay_from(src, addr, kind, yec, minconf, policy):
-    r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], minconf, None, policy)
-    txid = wait_opid(r if isinstance(r, str) else r.get("opid"))
+    """z_sendmany and its operation. An RpcError from the call itself means nothing was sent (the caller
+    may fall through on a selection_failure); OpFailed is the operation's end; once the call may have
+    reached the node, anything else (a timeout, the node not answering) is Unsettled."""
+    opid = None
+    try:
+        r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], minconf, None, policy)
+        opid = r if isinstance(r, str) else r.get("opid")
+        txid = wait_opid(opid, timeout=OP_TIMEOUT_SECONDS)
+    except RpcError:
+        raise
+    except Exception as e:  # a transport error while the operation may run
+        raise Unsettled(f"z_sendmany from {src}: {e}", opid) from e
     log(f"paid {yec} YEC ({kind}) from {src} in {txid}")
     return txid
+
+
+# Coins held back around a transparent payment whose outcome was unknown: {"opid", "hold", "since"}. While
+# any is pending, no other transparent payment or consolidation is made (they could pick the same coins).
+_pending = []
+
+
+def _unlock(hold, what):
+    try:
+        rpc("lockunspent", True, hold, timeout=30)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"could not unlock {len(hold)} coin(s) held back {what}: {e}")
+        return False
+
+
+def settle_pending(now=None):
+    """Unlock the coins held back for an unknown-outcome payment once its operation is final, the node no
+    longer knows it (a restart), or after PENDING_UNLOCK_SECONDS."""
+    now = time.time() if now is None else now
+    for p in list(_pending):
+        done = now - p["since"] > PENDING_UNLOCK_SECONDS or p["opid"] is None and now - p["since"] > OP_TIMEOUT_SECONDS
+        if not done and p["opid"] is not None:
+            st = rpc("z_getoperationstatus", [p["opid"]], timeout=30)
+            done = not st or st[0].get("status") in ("success", "failed", "cancelled")
+        if done and (not p["hold"] or _unlock(p["hold"], "for an unsettled payment")):
+            _pending.remove(p)
+            log(f"settled the held-back coins of operation {p['opid']}")
 
 
 def pay_transparent(addr, kind, zat):
     """From withdraw-only on: pay a transparent or post-quantum recipient from the wallet's transparent
     coins (z_sendmany ANY_TADDR, the coins of transparent_plan, the others locked around it; the change
-    goes to a transparent address of the wallet, which ANY_TADDR spends again). None when the coins
-    cannot cover it or the node refuses it (nothing sent), so the caller falls through to Sapling."""
+    goes to a transparent address of the wallet, which ANY_TADDR spends again). None when nothing was sent
+    and Sapling may pay instead: the coins cannot cover it, the node's selection found too little, or the
+    operation was cancelled. Any other failure raises (Unsettled when the outcome is unknown; then the
+    held-back coins stay locked until settle_pending)."""
+    if _pending:
+        return None
     plan = transparent_plan(zat)
     if plan is None:
         return None
     _take, hold = plan
+    keep_locked = False
     try:
         if hold:
             rpc("lockunspent", False, hold, timeout=30)
         try:
             return _pay_from("ANY_TADDR", addr, kind, zat / 1e8, SWEEP_MIN_CONF, "AllowFullyTransparent")
         except OpFailed as e:
-            log(f"transparent payment failed, paying from Sapling instead: {e}")
-            return None
+            if e.nothing_sent or selection_failure(e):
+                log(f"transparent payment not made, paying from Sapling instead: {e}")
+                return None
+            raise Unsettled(f"transparent payment failed after it was built: {e}") from e
+        except Unsettled as e:
+            if e.opid is not None or hold:
+                _pending.append({"opid": e.opid, "hold": hold, "since": time.time()})
+                keep_locked = True
+            raise
+        except RpcError as e:
+            if selection_failure(e):
+                log(f"transparent payment not made, paying from Sapling instead: {e}")
+                return None
+            raise
     finally:
-        if hold:
-            try:
-                rpc("lockunspent", True, hold, timeout=30)
-            except RpcError as e:
-                log(f"could not unlock {len(hold)} coin(s) held back from a payment: {e}")
+        if hold and not keep_locked:
+            _unlock(hold, "from a payment")
 
 
 def check_payable(kind):
@@ -636,7 +739,10 @@ def testnet_pay(addr, kind, zat):
     # a post-quantum recipient is a transparent (TX_PQPKH) output, revealed like a t-address
     policy = "FullPrivacy" if kind == "sapling" else "AllowRevealedRecipients"
     if not sapling_closed():
-        ensure_private(src, need)
+        try:
+            ensure_private(src, need)
+        except Unsettled as e:   # a shield whose outcome is unknown: nothing was paid yet
+            raise RpcError(f"shielding: {e}") from e
         return _pay_from(src, addr, kind, yec, 1, policy)
     if kind != "sapling":
         txid = pay_transparent(addr, kind, zat)
@@ -878,12 +984,21 @@ class H(http.server.BaseHTTPRequestHandler):
             check_payable(kind)
             _last_act = time.time()
             _counters["acts"] += 1
-            txid = testnet_pay(addr, kind, AMOUNT_ZAT)
+            try:
+                txid = testnet_pay(addr, kind, AMOUNT_ZAT)
+            except Unsettled as e:
+                txid = None
+                log(f"payment to {addr} unsettled, counted as paid: {e}")
             now = time.time()
             _ip_windows.record(ip, now)
             _addr_windows.record(addr, now)
             _cap.record(AMOUNT_ZAT, now)
             _paid_total += AMOUNT_ZAT
+            if txid is None:
+                _counters["unsettled"] += 1
+                return self._json(202, {"status": "unknown", "amountZat": AMOUNT_ZAT, "kind": kind,
+                                        "message": "The payment was handed to the node, but its outcome is not known yet. "
+                                                   "Check your wallet in a few minutes; this request counts against the limits."})
             return self._json(200, {"txid": txid, "amountZat": AMOUNT_ZAT, "kind": kind})
         finally:
             _lock.release()

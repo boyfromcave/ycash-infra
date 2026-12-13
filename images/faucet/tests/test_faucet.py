@@ -48,7 +48,7 @@ class Node:
         self.withdraw_only = None          # getblockchaininfo.saplingWithdrawOnly, when the network has the height
         self.balances = {}                 # z_getbalance per address (default 50 YEC)
         self.blocks = 600000               # getblockchaininfo.blocks
-        self.fail_any_taddr = False        # z_sendmany ANY_TADDR's operation fails
+        self.any_taddr_op = ("success", None)   # z_sendmany ANY_TADDR's operation: status, error message
         self.locked = []                   # lockunspent's current set
         self.calls = []
         # payTo's coins (listunspent): one 50 YEC payment, 3 deep
@@ -71,9 +71,8 @@ class Node:
                     "z_getbalance": node.balances.get(p[0], 50.0) if m == "z_getbalance" else None,
                     "validateaddress": validate(str(p[0])) if p else None,
                     "z_validateaddress": {"isvalid": str(p[0]).startswith("ytestsapling1"), "address_type": "sapling"} if p else None,
-                    "z_sendmany": ("opid-fail" if node.fail_any_taddr and p and p[0] == "ANY_TADDR" else "opid-1") if m == "z_sendmany" else None,
-                    "z_getoperationstatus": ([{"status": "failed", "error": {"message": "tx too large"}}] if p and p[0] == ["opid-fail"]
-                                             else [{"status": "success", "result": {"txid": "ab" * 32}}]) if m == "z_getoperationstatus" else None,
+                    "z_sendmany": ("opid-t" if p and p[0] == "ANY_TADDR" else "opid-1") if m == "z_sendmany" else None,
+                    "z_getoperationstatus": node.opstatus(p[0][0]) if m == "z_getoperationstatus" else None,
                     "generate": ["00" * 32],
                     "getnewaddress": TADDR,
                     "z_mergetoaddress": {"opid": "opid-2", "mergingTransparentValue": 50.0},
@@ -96,6 +95,15 @@ class Node:
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/"
+
+    def opstatus(self, opid):
+        status, err = self.any_taddr_op if opid == "opid-t" else ("success", None)
+        st = {"id": opid, "status": status}
+        if status == "success":
+            st["result"] = {"txid": "ab" * 32}
+        if err:
+            st["error"] = {"message": err}
+        return [st]
 
     def lock(self, p):
         unlock, coins = p
@@ -299,9 +307,36 @@ class Sweep(unittest.TestCase):
     def test_no_sweep_into_sapling_once_withdraw_only(self):
         self.coin(1, 10000000, 5)
         self.F._probe["sapling_closed"] = 1
-        self.assertIsNone(self.F.maybe_sweep())
+        self.assertIsNone(self.F.maybe_sweep())          # one small coin: nothing to consolidate
         self.assertEqual(self.merges(), [])
-        self.assertNotIn("listunspent", [m for m, _ in self.calls])
+
+    def test_consolidates_small_coins_t_to_t_once_withdraw_only(self):
+        self.F._probe["sapling_closed"] = 1
+        self.F.AMOUNT_ZAT = 100000000
+        small = [self.coin(i, 10000, 5) for i in range(20)]
+        big = self.coin(99, 200000000, 5)                # a coin that pays on its own is left alone
+        self.assertEqual(self.F.maybe_sweep(), "cd" * 32)
+        (merge,) = self.merges()
+        self.assertEqual((merge[1], merge[3], merge[6]), (TADDR, 20, "AllowFullyTransparent"))
+        (lock, _unlock) = [p for m, p in self.calls if m == "lockunspent"]
+        self.assertEqual(lock[1], [big])
+        self.assertTrue(small)
+        self.F._pending.append({"opid": "x", "hold": [], "since": 0})
+        self.assertIsNone(self.F.maybe_sweep())          # never while a payment's outcome is unknown
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_an_unlock_that_raises_any_error_is_logged(self):
+        self.coin(1, 10000000, 5)
+        self.coin(2, 10000000, 1)
+        rpc = self.F.rpc
+
+        def unlock_fails(method, *params, timeout=None):
+            if method == "lockunspent" and params[0] is True:
+                raise TimeoutError("timed out")
+            return rpc(method, *params, timeout=timeout)
+        self.F.rpc = unlock_fails
+        self.assertEqual(self.F.maybe_sweep(), "cd" * 32)
+        self.assertTrue([c for c in self.calls if c[0] == "log" and "could not unlock" in c[1]])
 
     def test_unlocks_even_when_the_merge_fails(self):
         self.coin(1, 10000000, 5)
@@ -453,6 +488,95 @@ class Testnet(unittest.TestCase):
 CHANGE = "smFaucetChangeAddress000000000000"
 
 
+class TransparentPay(unittest.TestCase):
+    """pay_transparent in-process (D1-D4 of the review): unlock errors, unknown outcomes, fall-through, fee."""
+
+    def setUp(self):
+        self.F = load_module(FAUCET_MODE="testnet", SWEEP_FROM=TADDR, OP_TIMEOUT_SECONDS="0.2")
+        self.calls, self.locked = [], []
+        self.coins = [utxo(1, 300000000), utxo(2, 20000000)]
+        self.op = ("success", None)
+        self.unlock_error = None
+        self.F.log = lambda msg: self.calls.append(("log", msg))
+
+        def rpc(method, *params, timeout=None):
+            self.calls.append((method, params))
+            if method == "listunspent":
+                return [c for c in self.coins if c["confirmations"] >= params[0]]
+            if method == "listlockunspent":
+                return list(self.locked)
+            if method == "lockunspent":
+                if params[0] and self.unlock_error:
+                    raise self.unlock_error
+                if params[0]:
+                    self.locked = [c for c in self.locked if c not in params[1]]
+                else:
+                    self.locked += params[1]
+                return True
+            if method == "z_sendmany":
+                return "opid-t"
+            if method == "z_getoperationstatus":
+                st = {"id": "opid-t", "status": self.op[0]}
+                if self.op[0] == "success":
+                    st["result"] = {"txid": "ef" * 32}
+                if self.op[1]:
+                    st["error"] = {"message": self.op[1]}
+                return [st]
+            raise AssertionError(method)
+        self.F.rpc = rpc
+
+    def test_d1_an_unlock_error_does_not_lose_a_sent_payment(self):
+        self.unlock_error = OSError("connection reset")
+        self.assertEqual(self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000), "ef" * 32)
+        self.assertTrue([c for c in self.calls if c[0] == "log" and "could not unlock" in c[1]])
+
+    def test_d2_a_timeout_keeps_the_coins_locked_until_the_operation_is_final(self):
+        self.op = ("executing", None)
+        with self.assertRaises(self.F.Unsettled):
+            self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
+        self.assertEqual(self.locked, [{"txid": f"{2:064x}", "vout": 0}])
+        self.assertEqual(len(self.F._pending), 1)
+        self.assertIsNone(self.F.pay_transparent(PQ_SLH, "post-quantum", 100000000))   # none while pending
+        self.F.settle_pending()
+        self.assertEqual(len(self.F._pending), 1)             # still running
+        self.op = ("success", None)
+        self.F.settle_pending()
+        self.assertEqual((self.F._pending, self.locked), ([], []))
+
+    def test_d2_a_transport_error_while_waiting_is_unsettled(self):
+        rpc = self.F.rpc
+
+        def drops(method, *params, timeout=None):
+            if method == "z_getoperationstatus":
+                raise TimeoutError("read timed out")
+            return rpc(method, *params, timeout=timeout)
+        self.F.rpc = drops
+        with self.assertRaises(self.F.Unsettled):
+            self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
+        self.assertTrue(self.locked)
+
+    def test_d3_only_a_selection_failure_or_a_cancel_falls_through(self):
+        for op in (("failed", "Insufficient funds: have 0.2, need 1.0015"),
+                   ("failed", "Insufficient transparent funds, have 0.2, need 1.0015"),
+                   ("cancelled", None)):
+            self.op = op
+            self.assertIsNone(self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000), op)
+            self.assertEqual(self.locked, [])
+        self.op = ("failed", "tx too large")
+        with self.assertRaises(self.F.Unsettled):
+            self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
+        self.assertEqual((self.locked, self.F._pending), ([], []))   # the operation is final: unlocked
+
+    def test_d4_fee_bound(self):
+        self.assertEqual(self.F.transparent_fee(1), 1500)      # PQ payee 44 + change 34 bytes = 3 actions
+        self.assertEqual(self.F.transparent_fee(3), 1500)
+        self.assertEqual(self.F.transparent_fee(50), 25000)
+        self.coins = [utxo(1, 100001499)]
+        self.assertIsNone(self.F.transparent_plan(100000000))
+        self.coins = [utxo(1, 100001500)]
+        self.assertIsNotNone(self.F.transparent_plan(100000000))
+
+
 def utxo(n, zat, conf=5, address=TADDR, **kw):
     return dict({"txid": f"{n:064x}", "vout": 0, "address": address, "amount": zat / 1e8, "amountZat": zat,
                  "confirmations": conf, "spendable": True}, **kw)
@@ -471,7 +595,7 @@ class WithdrawOnly(unittest.TestCase):
 
     def start(self, **env):
         f = Faucet(self.node, **dict({"FAUCET_MODE": "testnet", "FAUCET_PROFILE": "fast", "AMOUNT_ZAT": 100000000,
-                                      "SWEEP_FROM": TADDR, "SWEEP_SECONDS": 0}, **env))
+                                      "SWEEP_FROM": "", "SWEEP_SECONDS": 0}, **env))   # no sweep racing the requests
         self.addCleanup(f.stop)
         return f
 
@@ -479,7 +603,12 @@ class WithdrawOnly(unittest.TestCase):
         return [p for m, p in self.node.calls if m == method]
 
     def test_transparent_and_post_quantum_paid_from_transparent_coins_no_sweep(self):
-        f = self.start()
+        f = self.start(SWEEP_FROM=TADDR)
+        for _ in range(100):           # the first sweep cycle looked (and found nothing to consolidate)
+            if ("listunspent", [0, 9999999, [TADDR]]) in self.node.calls:
+                break
+            time.sleep(0.05)
+        time.sleep(0.2)
         for i, addr in enumerate((PQ_FALCON, TADDR + "x")):
             code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{20 + i}")
             self.assertEqual(code, 200, body)
@@ -511,7 +640,7 @@ class WithdrawOnly(unittest.TestCase):
     def test_many_small_coins_fall_through_to_sapling(self):
         # payTo after a busy day: 1,000 payments of 10,000 zat; 50 of them (the input cap) cover no payment
         self.node.utxos = [utxo(i, 10000) for i in range(1000)]
-        f = self.start()
+        f = self.start(CONSOLIDATE_MIN_COINS=100000)
         info = json.loads(f.get("/info")[1])
         self.assertTrue(info["available"])        # by the Sapling address alone
         code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.70")
@@ -524,18 +653,36 @@ class WithdrawOnly(unittest.TestCase):
         # /info judges the transparent coins by one payment's rule (the input cap, net of the fee), not the sum
         self.node.utxos = [utxo(i, 10000) for i in range(1000)]     # 0.1 YEC in all
         self.node.balances[SOURCE] = 0.0
-        f = self.start(AMOUNT_ZAT=1000000)                          # 0.01 YEC: more than 50 coins net of fees
+        f = self.start(AMOUNT_ZAT=1000000, CONSOLIDATE_MIN_COINS=100000)   # 0.01 YEC: more than 50 coins net of fees
         self.assertFalse(json.loads(f.get("/info")[1])["available"])
         self.assertEqual(f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.71")[0], 503)
         self.assertEqual(self.node.sends(), [])
 
-    def test_a_failed_transparent_payment_falls_through_to_sapling(self):
-        self.node.fail_any_taddr = True
+    def test_a_selection_failure_falls_through_to_sapling(self):
+        self.node.any_taddr_op = ("failed", "Insufficient funds: have 0.50, need 1.0015")
         f = self.start()
         code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.80")
         self.assertEqual(code, 200, body)
         self.assertEqual([s[0] for s in self.node.sends()], ["ANY_TADDR", SOURCE])
         self.assertEqual(self.node.locked, [])
+
+    def test_any_other_failure_is_unknown_counted_and_not_paid_twice(self):
+        self.node.any_taddr_op = ("failed", "tx too large")
+        f = self.start()
+        code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.81")
+        self.assertEqual(code, 202, body)
+        self.assertEqual(json.loads(body)["status"], "unknown")
+        self.assertEqual([s[0] for s in self.node.sends()], ["ANY_TADDR"])
+        self.assertEqual(f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.82")[0], 429)   # the address's window
+        self.assertIn('faucet_requests_total{kind="unsettled"} 1', f.get("/metrics")[1])
+
+    def test_a_timeout_is_unknown_and_keeps_the_coins_locked(self):
+        self.node.utxos = [utxo(1, 300000000), utxo(2, 20000000)]
+        self.node.any_taddr_op = ("executing", None)
+        f = self.start(OP_TIMEOUT_SECONDS=1)
+        code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.83")
+        self.assertEqual(code, 202, body)
+        self.assertEqual(self.node.locked, [{"txid": f"{2:064x}", "vout": 0}])
 
     def test_sapling_paid_from_sapling_while_it_lasts_then_refused_in_plain_words(self):
         f = self.start()
@@ -566,7 +713,7 @@ class WithdrawOnly(unittest.TestCase):
     def test_closes_a_few_blocks_early(self):
         self.node.withdraw_only = {"height": 535072, "nextblock": False}
         self.node.blocks = 535061                 # next block 535,062 = the height less 10
-        f = self.start()
+        f = self.start(SWEEP_FROM=TADDR)
         self.assertTrue(json.loads(f.get("/info")[1])["saplingWithdrawOnly"]["active"])
         time.sleep(0.5)
         self.assertEqual(self.calls("z_mergetoaddress"), [])
@@ -574,12 +721,16 @@ class WithdrawOnly(unittest.TestCase):
     def test_height_set_but_not_reached_changes_nothing(self):
         self.node.withdraw_only = {"height": 535072, "nextblock": False}
         self.node.blocks = 535000
-        f = self.start()
+        f = self.start(SWEEP_FROM=TADDR)
         for _ in range(100):           # the first sweep, before any payment holds the lock
             if self.calls("z_mergetoaddress"):
                 break
             time.sleep(0.05)
         self.assertTrue(self.calls("z_mergetoaddress"))
+        for _ in range(100):           # and its end (it holds the payment lock until then)
+            if "faucet_swept_zat_total 5000000000" in f.get("/metrics")[1]:
+                break
+            time.sleep(0.05)
         code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.50")
         self.assertEqual(code, 200, body)
         self.assertEqual(self.node.sends()[0][0], SOURCE)

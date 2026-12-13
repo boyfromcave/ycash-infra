@@ -63,6 +63,7 @@ $("send").onclick = async () => {
     out.textContent = info && info.saplingWithdrawOnly && info.saplingWithdrawOnly.active
       ? "sending…" : "sending… (up to a few minutes when the faucet has to shield new funds first)";
     const r = JSON.parse(await get(q));
+    if (r.status === "unknown") { out.className = "out"; out.textContent = r.message; $("send").disabled = false; refresh(); return; }
     out.className = "out ok";
     out.textContent = `sent ${r.amountZat / 1e8} testnet YEC (${r.kind}) in transaction ${r.txid}. It confirms with the next block (about 75 s).`;
   } catch (e) { out.className = "out err"; out.textContent = e.message; }
