@@ -11,9 +11,11 @@ import hashlib
 import http.server
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -78,7 +80,10 @@ class Node:
                     "generate": ["00" * 32],
                     "getnewaddress": TADDR,
                     "z_mergetoaddress": {"opid": "opid-2", "mergingTransparentValue": 50.0},
-                    "listunspent": [u for u in node.utxos if u["confirmations"] >= p[0]] if m == "listunspent" else None,
+                    # as ycashd (AvailableCoins): a locked coin is not listed
+                    "listunspent": [u for u in node.utxos if u["confirmations"] >= p[0]
+                                    and {"txid": u["txid"], "vout": u["vout"]} not in node.locked] if m == "listunspent" else None,
+                    "z_listoperationids": [],
                     "listlockunspent": list(node.locked),
                     "lockunspent": node.lock(p) if m == "lockunspent" else None,
                 }.get(m)
@@ -96,7 +101,7 @@ class Node:
 
         self.known = {"getblockcount", "getrawmempool", "getblockchaininfo", "z_listaddresses", "z_getbalance",
                       "validateaddress", "z_validateaddress", "z_sendmany", "z_getoperationstatus", "generate", "getnewaddress", "z_mergetoaddress",
-                      "listunspent", "listlockunspent", "lockunspent"}
+                      "listunspent", "listlockunspent", "lockunspent", "z_listoperationids"}
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/"
@@ -236,8 +241,9 @@ class Sweep(unittest.TestCase):
 
         def rpc(method, *params, timeout=None):
             self.calls.append((method, params))
-            if method == "listunspent":
-                return [c for c in self.coins if c["confirmations"] >= params[0]]
+            if method == "listunspent":     # as ycashd: a locked coin is not listed
+                return [c for c in self.coins if c["confirmations"] >= params[0]
+                        and {"txid": c["txid"], "vout": c["vout"]} not in self.locked]
             return {"listlockunspent": self.locked, "lockunspent": True,
                     "z_mergetoaddress": {"opid": "opid-3", "mergingTransparentValue": 0.1, "mergingUTXOs": 1}}[method]
         self.F.rpc = rpc
@@ -502,14 +508,21 @@ class TransparentPay(unittest.TestCase):
         self.coins = [utxo(1, 300000000), utxo(2, 20000000)]
         self.op = ("success", None)
         self.unlock_error = None
+        self.running = []
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.F.HELD_FILE = os.path.join(self.tmp, "held.json")
         self.F.log = lambda msg: self.calls.append(("log", msg))
 
         def rpc(method, *params, timeout=None):
             self.calls.append((method, params))
-            if method == "listunspent":
-                return [c for c in self.coins if c["confirmations"] >= params[0]]
+            if method == "listunspent":     # as ycashd: a locked coin is not listed
+                return [c for c in self.coins if c["confirmations"] >= params[0]
+                        and {"txid": c["txid"], "vout": c["vout"]} not in self.locked]
             if method == "listlockunspent":
                 return list(self.locked)
+            if method == "z_listoperationids":
+                return list(self.running) if params[0] in ("queued", "executing") else []
             if method == "lockunspent":
                 if params[0] and self.unlock_error:
                     raise self.unlock_error
@@ -587,10 +600,44 @@ class TransparentPay(unittest.TestCase):
         self.assertTrue(self.locked)
         self.assertEqual(len(self.F._pending), 1)
 
-    def test_stale_locks_on_wallet_coins_are_lifted_at_start(self):
-        self.locked = [{"txid": f"{2:064x}", "vout": 0}, {"txid": "ff" * 32, "vout": 7}]   # the second: not the wallet's
+    def held_file(self):
+        with open(self.F.HELD_FILE) as fh:
+            return json.load(fh)
+
+    def test_held_coins_are_written_before_the_lock_and_cleared_after(self):
+        seen = []
+        rpc = self.F.rpc
+
+        def spy(method, *params, timeout=None):
+            if method == "lockunspent" and params[0] is False:
+                seen.append(self.held_file())     # already on disk when the node locks
+            return rpc(method, *params, timeout=timeout)
+        self.F.rpc = spy
+        self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
+        self.assertEqual(seen, [[{"txid": f"{2:064x}", "vout": 0}]])
+        self.assertEqual(self.held_file(), [])
+
+    def test_an_unsettled_payment_stays_in_the_file(self):
+        self.op = ("executing", None)
+        with self.assertRaises(self.F.Unsettled):
+            self.F.pay_transparent(PQ_FALCON, "post-quantum", 100000000)
+        self.assertEqual(self.held_file(), [{"txid": f"{2:064x}", "vout": 0}])
+
+    def test_a_restart_lifts_exactly_the_recorded_locks_once_no_operation_runs(self):
+        mine = {"txid": f"{2:064x}", "vout": 0}
+        other = {"txid": "ff" * 32, "vout": 7}           # locked by someone else: never touched
+        self.locked = [mine, other]
+        with open(self.F.HELD_FILE, "w") as fh:
+            json.dump([mine], fh)
+        self.F.load_stale()
+        self.running = ["opid-old"]                      # the node outlived the faucet and still runs one
+        self.assertEqual(self.F.unlock_stale(), 0)
+        self.assertEqual(self.locked, [mine, other])
+        self.running = []
         self.assertEqual(self.F.unlock_stale(), 1)
-        self.assertEqual(self.locked, [{"txid": "ff" * 32, "vout": 7}])
+        self.assertEqual(self.locked, [other])
+        self.assertEqual(self.held_file(), [])
+        self.assertEqual(self.F.unlock_stale(), 0)       # done once
 
     def test_d4_fee_bound(self):
         self.assertEqual(self.F.transparent_fee(1), 1500)      # PQ payee 44 + change 34 bytes = 3 actions

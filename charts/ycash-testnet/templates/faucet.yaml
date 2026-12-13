@@ -86,6 +86,9 @@ spec:
             - { name: FAUCET_FROM, value: {{ $f.wallet.from | quote }} }
             - { name: PARAMS_ENABLED, value: {{ ternary "1" "0" $f.params.enabled | quote }} }
             - { name: PARAMS_DIR, value: /params }
+            # the coins it holds locked, on the pod's emptyDir (/tmp): kept across a container restart,
+            # which is when the node's locks outlive the faucet
+            - { name: HELD_FILE, value: /tmp/faucet-held.json }
           ports: [{ name: http, containerPort: 8080 }]
           volumeMounts:
             - { name: tmp, mountPath: /tmp }

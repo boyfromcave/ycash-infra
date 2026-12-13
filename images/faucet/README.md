@@ -67,7 +67,14 @@ or sweep sent just before it cannot be mined across it. Once closed:
   twice), and `faucet_requests_total{kind="unsettled"}` counts it. While the operation may still run,
   the held-back coins stay locked and no other transparent payment or consolidation is made, until
   the operation is final, the node no longer knows it, or 30 minutes pass;
-- at start the faucet unlocks the wallet coins a previous run left locked (it was stopped mid-payment);
+- every coin the faucet locks (`lockunspent`, around a payment or a sweep) is written first to
+  `HELD_FILE` and removed once unlocked. The node's locks are in memory and outlive the faucet, so at
+  start the faucet lifts exactly the coins that file lists, never others, and not while the node
+  still runs an operation (`z_listoperationids` queued or executing: a node that outlived the faucet
+  may still run the payment). It tries again every probe cycle until it can. The node itself also
+  locks the coins of a running operation; those are never in the file. The x402 host mounts
+  `NET/x402/faucet` at `/state` (`HELD_FILE=/state/held.json`); the testnet chart uses its emptyDir
+  (`/tmp/faucet-held.json`, kept across a container restart). Empty `HELD_FILE` = not kept;
 - a Sapling recipient is paid from the Sapling address only (Sapling to Sapling stays valid). When
   that address cannot cover one payment the request gets HTTP 409, checked before it takes the
   rate-limit slot, with a plain-language reason that offers a post-quantum (`tqf…`/`tqs…`) or

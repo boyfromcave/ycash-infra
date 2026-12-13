@@ -126,6 +126,9 @@ x402_files() { # net file
   chmod 0711 "$X"; chmod 0700 "$X/secrets"
   ( umask 077
     [ -s "$X/secrets/api-key" ] || openssl rand -hex 32 > "$X/secrets/api-key" )
+  # the faucet's one writable file: the coins it holds locked (HELD_FILE), so a restart lifts its locks
+  mkdir -p "$X/faucet"; chmod 0700 "$X/faucet"
+  if [ "$(id -u)" = 0 ]; then chown "$UID_X4FAUCET:$UID_X4FAUCET" "$X/faucet"; fi
   if x4_shielded "$f"; then
     x4_receipt_key "$X/secrets/receipt-key"
     # the registry and its lock: written by the API (an issued address per 402) and the facilitator
@@ -259,6 +262,7 @@ PARAMS_ENABLED=0
 SWEEP_FROM=$(cat "$X/payto")
 SWEEP_MIN_ZAT=$(cfg "$f" .x402.faucet.sweep_min_zat)
 SWEEP_MIN_CONF=$((X4_SETTLE_MAX_CONF + 1))
+HELD_FILE=/state/held.json
 ENV
   )
 }
@@ -560,6 +564,7 @@ YAML
     user: "$UID_X4FAUCET:$UID_X4FAUCET"
     read_only: true
     tmpfs: ["/tmp:size=8m"]
+    volumes: ["$X/faucet:/state"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     env_file: [$X/faucet.env]

@@ -309,29 +309,93 @@ def probe():
         log(f"probe failed: {e}")
 
 
+# Coins this process has locked (lockunspent) and not unlocked yet, persisted to HELD_FILE before each lock
+# (write-ahead) so that a run stopped mid-payment or mid-sweep has its locks lifted by the next one. The
+# node's locks are in memory and outlive the faucet; the node itself also locks the coins of a running
+# operation (LockSpendable), which this list never names. Empty HELD_FILE = not persisted.
+HELD_FILE = os.environ.get("HELD_FILE", "")
+_held = []
+_stale = []        # read from HELD_FILE at start: a previous run's locks, lifted once no operation runs
+
+
+def _save_held():
+    if not HELD_FILE:
+        return
+    try:
+        tmp = HELD_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(_held + [c for c in _stale if c not in _held], fh)
+        os.replace(tmp, HELD_FILE)
+    except OSError as e:
+        log(f"could not write {HELD_FILE}: {e}")
+
+
+def hold_coins(hold):
+    """lockunspent the coins, recorded in HELD_FILE first."""
+    _held.extend(c for c in hold if c not in _held)
+    _save_held()
+    rpc("lockunspent", False, hold, timeout=30)
+
+
+def _unlock(hold, what):
+    try:
+        rpc("lockunspent", True, hold, timeout=30)
+    except Exception as e:  # noqa: BLE001
+        log(f"could not unlock {len(hold)} coin(s) held back {what}: {e}")
+        return False
+    _held[:] = [c for c in _held if c not in hold]
+    _save_held()
+    return True
+
+
+def load_stale():
+    """At start: the coins a previous run recorded as locked."""
+    global _stale
+    if not HELD_FILE or not os.path.exists(HELD_FILE):
+        return
+    try:
+        with open(HELD_FILE) as fh:
+            _stale = [{"txid": str(c["txid"]), "vout": int(c["vout"])} for c in json.load(fh)]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log(f"could not read {HELD_FILE}: {e}")
+
+
 def unlock_stale():
-    """At start (testnet): a lock this process set and did not lift (it was stopped mid-payment) outlives
-    it in the node. Unlock the wallet's transparent coins that are locked; nothing else in the faucet's
-    wallet node locks coins."""
-    locked = rpc("listlockunspent", timeout=30)
-    if not locked:
+    """Unlock exactly the coins a previous run left locked (load_stale), but not while the node runs an
+    operation (z_listoperationids queued or executing): a node that outlived the faucet may still run
+    the payment those locks were made for. Retried every prober cycle until done. Returns how many."""
+    global _stale
+    if not _stale:
         return 0
-    mine = {(c["txid"], c["vout"]) for c in rpc("listunspent", 0, 9999999, timeout=30)}
-    stale = [c for c in locked if (c["txid"], c["vout"]) in mine]
-    if stale:
+    if rpc("z_listoperationids", "queued", timeout=30) or rpc("z_listoperationids", "executing", timeout=30):
+        return 0
+    stale, done = list(_stale), 0
+    try:
         rpc("lockunspent", True, stale, timeout=30)
-        log(f"unlocked {len(stale)} coin(s) a previous run left locked")
-    return len(stale)
+        done = len(stale)
+    except RpcError:
+        for c in stale:          # one by one: a coin the wallet no longer knows is refused alone
+            try:
+                rpc("lockunspent", True, [c], timeout=30)
+                done += 1
+            except RpcError as e:
+                log(f"stale lock {c['txid']}:{c['vout']} not lifted: {e}")
+    _stale = []
+    _save_held()
+    log(f"lifted {done} lock(s) a previous run left")
+    return done
 
 
 def prober():
     if MODE == "testnet":
-        try:
-            unlock_stale()
-        except Exception as e:  # noqa: BLE001
-            log(f"could not check for stale locks: {e}")
+        load_stale()
     while True:
         probe()
+        if MODE == "testnet":
+            try:
+                unlock_stale()
+            except Exception as e:  # noqa: BLE001
+                log(f"could not lift stale locks: {e}")
         try:
             settle_pending()
         except Exception as e:  # noqa: BLE001
@@ -631,15 +695,12 @@ def maybe_sweep(now=None):
         # merge and unlocked after it; coins someone else locked are left as they are
         try:
             if hold:
-                rpc("lockunspent", False, hold, timeout=30)
+                hold_coins(hold)
             r = rpc("z_mergetoaddress", SWEEP_FROM, dest, None, len(ripe), 0, "", policy, timeout=60)
             txid = wait_opid(r["opid"])
         finally:
             if hold:
-                try:
-                    rpc("lockunspent", True, hold, timeout=30)
-                except Exception as e:  # noqa: BLE001
-                    log(f"sweep: could not unlock {len(hold)} coin(s) it held back: {e}")
+                _unlock(hold, "by the sweep")
         zat = round(float(r.get("mergingTransparentValue", 0)) * 1e8)
         if what == "swept":
             _swept_total += zat
@@ -689,15 +750,6 @@ def _pay_from(src, addr, kind, yec, minconf, policy):
 _pending = []
 
 
-def _unlock(hold, what):
-    try:
-        rpc("lockunspent", True, hold, timeout=30)
-        return True
-    except Exception as e:  # noqa: BLE001
-        log(f"could not unlock {len(hold)} coin(s) held back {what}: {e}")
-        return False
-
-
 def settle_pending(now=None):
     """Unlock the coins held back for an unknown-outcome payment once its operation is final, the node no
     longer knows it (a restart), or after PENDING_UNLOCK_SECONDS."""
@@ -728,7 +780,7 @@ def pay_transparent(addr, kind, zat):
     keep_locked = False
     try:
         if hold:
-            rpc("lockunspent", False, hold, timeout=30)
+            hold_coins(hold)
         try:
             return _pay_from("ANY_TADDR", addr, kind, zat / 1e8, SWEEP_MIN_CONF, "AllowFullyTransparent")
         except OpFailed as e:   # _pay_from raises it only when nothing was sent
