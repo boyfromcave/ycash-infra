@@ -234,7 +234,7 @@ its pool flag; `make kind-personas-up` again puts it back (it is resumable).
 ### kogany on kind (the third node line, regtest only)
 
 ```bash
-make image-koganyd KOGANY=<kogany tree> KOGANY_JOBS=4   # ycash/koganyd:local (koganyd --features ycash)
+make image-koganyd KOGANY=<kogany tree> KOGANY_JOBS=4   # ycash/koganyd:local (koganyd --features "ycash yugen"; ycash alone on a tree without yugen)
 make kind-up-kogany     # cluster ycash-kogany + add-ons + the chart with values-kind.yaml + values-kind-kogany.yaml
 make kind-down-kogany   # deletes ycash-kogany only
 ```

@@ -1,5 +1,5 @@
 {{- if include "yc.kogany" . }}
-# The kogany node (workspace kogany plan W9-c): koganyd --features ycash, one replica, its state on a
+# The kogany node (workspace kogany plan W9-c): koganyd --features "ycash yugen" (ycash alone before Yugen), one replica, its state on a
 # PVC. kogany's image (kogany docker/Dockerfile, runtime stage) runs as uid 10001; the pod starts
 # koganyd itself rather than through the image's entrypoint (no setpriv under runAsNonRoot).
 apiVersion: apps/v1
