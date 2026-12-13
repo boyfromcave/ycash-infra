@@ -5,3 +5,26 @@
 id = "GHSA-wj6h-64fc-37mp"
 ignoreUntil = 2027-01-20T00:00:00Z
 reason = "python-ecdsa Minerva timing attack (CVE-2024-23342; aliases PYSEC-2026-1325, which this entry also filters; no fixed release). In contrib/secops/checkov-requirements.txt only: checkov is a CI scanner that never signs, generates keys or does ECDH with ecdsa; signature verification is unaffected. Nothing that ships uses it."
+
+# --- contrib/secops/checkov-requirements.txt: orjson (accepted by the Yellowback lead architect, 2026-12-13) ---
+# osv-scanner.toml ignores by advisory ID for every lockfile; orjson is in no lockfile here but the checkov one.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-01-25T00:00:00Z
+reason = "Triaged 2026-12-13. orjson 3.13.0 (contrib/secops/checkov-requirements.txt: policy-sentry <- checkov), published 2026-12-08/10 with no fixed release (3.13.0 is the newest). A CI tool only, never in anything this repository ships or deploys: the hash-locked Checkov venv of the secops `checkov` job, which scans only this repository's own checked-out Terraform, rendered charts and Dockerfiles (contrib/secops/checkov.sh); no input from outside the checked-out tree reaches orjson. Revisit when orjson ships a fix: bump the lock (uv pip compile) and drop these four entries. This one: hash collisions in orjson.loads() can substitute one JSON object key for another (CVE-2026-111182, GHSA-8w9h-qcf8-jg86)."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+ignoreUntil = 2027-01-25T00:00:00Z
+reason = "orjson 3.13.0: as PYSEC-2026-4403 (Checkov's policy-sentry dependency, CI tool only, no fixed release). Heap buffer overflow in orjson.dumps() on strings followed by numbers (CVE-2026-111186, GHSA-gxwc-9pfr-x84p)."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-01-25T00:00:00Z
+reason = "orjson 3.13.0: as PYSEC-2026-4403 (Checkov's policy-sentry dependency, CI tool only, no fixed release). Use-after-free in orjson.loads() when decoding a released memoryview (CVE-2026-111189, GHSA-xx49-6mph-j9xm)."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-01-25T00:00:00Z
+reason = "orjson 3.13.0: as PYSEC-2026-4403 (Checkov's policy-sentry dependency, CI tool only, no fixed release). Heap buffer overflow in orjson.dumps() when closing nested arrays (CVE-2026-120506, GHSA-x24x-6cph-g679)."
