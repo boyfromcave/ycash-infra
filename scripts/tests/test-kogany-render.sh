@@ -30,6 +30,8 @@ has "$kog" 'image: ycash/koganyd:local' 'kogany: the koganyd image'
 for nu in Overwinter Sapling Ycash Blossom Heartwood Canopy Vault; do
   has "$kog" "    $nu = 1" "kogany: koganyd.toml activation_heights.$nu = 1 (= ycashd -nuparams)"
 done
+has "$kog" '    pq_falcon_height = 0' 'kogany: koganyd.toml activation_heights.pq_falcon_height = 0 (= ycashd -pqfalcon=1)'
+hasnt "$(helm template t "$CHART" -f "$CHART/values-kind.yaml" --set nodeLine=kogany --set-json 'kogany.activationHeights={"Vault":1}')" 'pq_falcon_height' 'kogany: no Falcon height unless one is given'
 has "$kog" 'p2p_stack = "legacy"' 'kogany: the legacy P2P stack only (K-11)'
 hasnt "$kind" 't-kogany' 'ycash6: nothing kogany renders'
 has "$kind" '- { name: YCASHD_RPC_HOST, value: "t-ycashd" }' 'ycash6: lightwalletd-dd reads ycashd'

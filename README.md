@@ -83,9 +83,30 @@ The `ycashd` image is built from the workspace's `ycash6` tree as checked out, w
 (beta3) or 11 (beta4: the v2 coinbase price tag with a post-quantum payout key), and
 `lightwalletd-dd` built from the same `upgrade/vault` accepts it (`MinRPCVersion..KnownRPCVersion`:
 9..11 from beta4, 9..10 in beta3, exactly 9 before). The chart's arming Job accepts a node whose
-`rpcversion` is in `ycashd.rpcVersion..ycashd.rpcVersionMax`, by default 9..11, so no `--set` is
+`rpcversion` is in `ycashd.rpcVersion..ycashd.rpcVersionMax`, by default 9..14, so no `--set` is
 needed for these trees. For a lightwalletd-dd from before beta4 set `ycashd.rpcVersionMax=10`
-(before beta3, `9`); for an older line, both values to the number `make line` prints.
+(before beta3, `9`; an `upgrade/vault` one from beta4, `11`); for an older line, both values to the
+number `make line` prints.
+
+**PQREADY (`upgrade/pqready`, ycashd 6.25.0, `rpcversion` 14).** The upgrades are now ordered
+PQREADY → Vault → Yugen. PQREADY (branch ID `50515231`) sits directly before Vault and carries the
+post-quantum signature schemes and addresses and a two-step coinbase rule: from step 1 a mature
+coinbase paid to a post-quantum address is spent without shielding; from step 2 every coinbase
+output of value pays a post-quantum address, and no coinbase must be shielded any more. Nothing in
+this repository decides those rules: `yindex` and the probes read what the node answers.
+`getblocktemplate` carries `pqcoinbase` (`step`, `step1height`, `step2height`) on a network with a
+step 1 height. On regtest a Vault height with no PQREADY height implies PQREADY at the same height
+(ycashd and koganyd alike), so the kind overlay's `-nuparams` and `kogany.activationHeights` need no
+change; the kogany configmap renders a `PQReady` height when one is given. From step 2 a node whose
+`-mineraddress` is not post-quantum refuses to start, and a node with a wallet and no
+`-mineraddress` mines to a post-quantum address of its own; regtest has no step 2 unless
+`-pqcoinbaseonlyheight` is set. `LINE=pqready` selects `upgrade/pqready`, but **it does not pass
+`make line` yet**: `make line` (below) requires the ycashd trees to speak one rpcversion, and on
+`upgrade/pqready` ycash6 reports 14 while ycash-dd still reports 11, so every image target stops at
+`rpcversion differs between the node trees: 14 11`. It works once ycash-dd's `upgrade/pqready`
+reports 14. The kind-on-kogany overlay gives koganyd the rig's Falcon height
+(`activation_heights.pq_falcon_height = 0`, ycashd's `-pqfalcon=1`), so both nodes judge a coinbase
+paying an FN-DSA-512 script alike.
 `yindex` indexes the
 post-quantum address forms (below), and the regtest arming Job creates the attestor set at the
 YED module's `BOND_MATURITY` (8 on regtest), above the post-quantum line's floor of 2.
@@ -152,10 +173,10 @@ main repo dirs `../ycash6`, `../ycash-dd` and `../lightwalletd-dd` (override `YC
 `BRANCH=upgrade/quantum-vaults`, `LINE=vault` for `upgrade/vault`). `make line` checks that each
 tree's HEAD contains `BRANCH`, that the ycashd trees speak one rpcversion and that
 lightwalletd-dd accepts it (`RPC_VERSION=11` requires that number), and prints it. lightwalletd-dd
-accepts the node rpcversions `MinRPCVersion..KnownRPCVersion` (9..11 from beta4), and the chart's
-arming Job refuses a node whose rpcversion is outside `ycashd.rpcVersion..ycashd.rpcVersionMax`
-(default 9..11: `upgrade/vault` trees speak 11 from beta4, 10 in beta3; for an older line set both
-to `make line`'s number). The node image needs
+accepts the node rpcversions `MinRPCVersion..KnownRPCVersion` (9..11 from beta4, 9..14 on
+`upgrade/pqready`), and the chart's arming Job refuses a node whose rpcversion is outside
+`ycashd.rpcVersion..ycashd.rpcVersionMax` (default 9..14: `upgrade/vault` trees speak 11 from beta4,
+10 in beta3, `upgrade/pqready` trees 14; for an older line set both to `make line`'s number). The node image needs
 `contrib/docker/ycashd/` (K0a) in the node tree; the first build is a full `zcutil/build.sh` and
 takes 1–2 h on a laptop (depends are cached in a Docker build-cache mount afterwards).
 

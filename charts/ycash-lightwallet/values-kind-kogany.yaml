@@ -4,8 +4,10 @@
 # StatefulSet becomes kogany's test rig (connect= kogany): it keeps the wallet, mines, arms YED.
 nodeLine: kogany
 kogany:
-  # = values-kind.yaml's ycashd -nuparams: every upgrade at 1, Vault (6d5b7a31) at 1. Falcon
-  # (-pqfalcon=1 there) has no kogany key yet (kogany plan finding W3-c/F-1).
+  # = values-kind.yaml's ycashd -nuparams: every upgrade at 1, Vault (6d5b7a31) at 1 (PQREADY with
+  # it, at 1, on both nodes). Falcon: -pqfalcon=1 there, so the same here (activation_heights
+  # .pq_falcon_height = 0): from step 1 both nodes take a coinbase paying an FN-DSA-512 script.
   activationHeights: { Overwinter: 1, Sapling: 1, Ycash: 1, Blossom: 1, Heartwood: 1, Canopy: 1, Vault: 1 }
+  pqFalconHeight: 0
   storage: { size: 5Gi }
   resources: { requests: { cpu: 250m, memory: 512Mi }, limits: { memory: 3Gi } }
