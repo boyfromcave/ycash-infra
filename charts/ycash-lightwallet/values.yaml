@@ -77,7 +77,7 @@ ycashd:
 
 # ---- the node line lightwalletd-dd and yindex read (workspace kogany plan W9-c) ----------------
 # ycash6: the ycashd StatefulSet above serves them (the default). kogany: a kogany node (koganyd
-# --features ycash, the third node line, a Rust node of the Zebra lineage) serves them instead, and
+# --features "ycash yugen", the third node line, a Rust node of the Zebra lineage) serves them instead, and
 # the ycashd StatefulSet becomes its test rig (kogany plan W9-a): `connect=` kogany and no listen, so
 # every block its miner makes and every transaction its wallet sends reaches the network through
 # kogany, which validates them. The rig keeps the wallet (kogany is wallet-less, plan K-3): the miner,
