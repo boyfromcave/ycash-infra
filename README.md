@@ -100,8 +100,13 @@ step 1 height. On regtest a Vault height with no PQREADY height implies PQREADY 
 change; the kogany configmap renders a `PQReady` height when one is given. From step 2 a node whose
 `-mineraddress` is not post-quantum refuses to start, and a node with a wallet and no
 `-mineraddress` mines to a post-quantum address of its own; regtest has no step 2 unless
-`-pqcoinbaseonlyheight` is set. `LINE=pqready` builds the images from `upgrade/pqready`
-(`make line`, below, requires the ycashd trees to speak one rpcversion).
+`-pqcoinbaseonlyheight` is set. `LINE=pqready` selects `upgrade/pqready`, but **it does not pass
+`make line` yet**: `make line` (below) requires the ycashd trees to speak one rpcversion, and on
+`upgrade/pqready` ycash6 reports 14 while ycash-dd still reports 11, so every image target stops at
+`rpcversion differs between the node trees: 14 11`. It works once ycash-dd's `upgrade/pqready`
+reports 14. The kind-on-kogany overlay gives koganyd the rig's Falcon height
+(`activation_heights.pq_falcon_height = 0`, ycashd's `-pqfalcon=1`), so both nodes judge a coinbase
+paying an FN-DSA-512 script alike.
 `yindex` indexes the
 post-quantum address forms (below), and the regtest arming Job creates the attestor set at the
 YED module's `BOND_MATURITY` (8 on regtest), above the post-quantum line's floor of 2.

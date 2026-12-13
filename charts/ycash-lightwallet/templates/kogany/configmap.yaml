@@ -44,6 +44,9 @@ data:
     {{ $nu }} = {{ int . }}
     {{- end }}
     {{- end }}
+    {{- if not (kindIs "invalid" .Values.kogany.pqFalconHeight) }}
+    pq_falcon_height = {{ int .Values.kogany.pqFalconHeight }}
+    {{- end }}
 
     [rpc]
     listen_addr = "0.0.0.0:{{ .Values.kogany.rpc.port }}"

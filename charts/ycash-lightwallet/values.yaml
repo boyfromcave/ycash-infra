@@ -90,6 +90,10 @@ kogany:
   # koganyd.toml's network.network.params.activation_heights, which must equal ycashd's -nuparams
   # (both nodes validate the same chain). Overwinter, Sapling, Ycash, Blossom, Heartwood, Canopy, Vault.
   activationHeights: {}
+  # koganyd.toml's activation_heights.pq_falcon_height: the post-quantum Falcon height (FN-DSA-512,
+  # scheme 0x02), which must equal ycashd's (-pqfalcon=1 is 0, -pqfalconheight=<h> is h). Not an
+  # upgrade. Unset (null) renders nothing: kogany then has no Falcon height on regtest.
+  pqFalconHeight: null
   logFilter: info
   # Zakura's [state] storage_mode (workspace docs/plans/kogany/research/pruning-assessment.md,
   # decisions 4, 7, 8). archive (the default) keeps every raw transaction. pruned keeps them for
