@@ -659,8 +659,8 @@ class WithdrawOnly(unittest.TestCase):
 
     def setUp(self):
         self.node = Node()
-        self.node.withdraw_only = {"height": 535072, "nextblock": True}
-        self.node.blocks = 535100
+        self.node.withdraw_only = {"height": 536224, "nextblock": True}
+        self.node.blocks = 536252
 
     def tearDown(self):
         self.node.srv.shutdown()
@@ -791,7 +791,7 @@ class WithdrawOnly(unittest.TestCase):
         self.node.balances[SOURCE] = 1.0005        # below one payment and its fee margin
         code, body = f.get(f"/send?addr={ZADDR}2", xff="203.0.113.31")
         self.assertEqual(code, 409, body)
-        for word in ("535072", "tqf", "tqs", "Sapling to Sapling still works", "too low"):
+        for word in ("536224", "tqf", "tqs", "Sapling to Sapling still works", "too low"):
             self.assertIn(word, body)
         self.assertEqual(len(self.node.sends()), 1)
         self.assertIn('faucet_requests_total{kind="refused"} 1', f.get("/metrics")[1])
@@ -804,21 +804,21 @@ class WithdrawOnly(unittest.TestCase):
         self.node.balances[SOURCE] = 0.0
         f = self.start()
         info = json.loads(f.get("/info")[1])
-        self.assertEqual(info["saplingWithdrawOnly"], {"height": 535072, "active": True})
+        self.assertEqual(info["saplingWithdrawOnly"], {"height": 536224, "active": True})
         self.assertFalse(info["saplingAvailable"])
         self.assertTrue(info["available"])        # payTo's 50 YEC coin still pays transparent and post-quantum
 
     def test_closes_a_few_blocks_early(self):
-        self.node.withdraw_only = {"height": 535072, "nextblock": False}
-        self.node.blocks = 535061                 # next block 535,062 = the height less 10
+        self.node.withdraw_only = {"height": 536224, "nextblock": False}
+        self.node.blocks = 536213                 # next block 536,214 = the height less 10
         f = self.start(SWEEP_FROM=TADDR)
         self.assertTrue(json.loads(f.get("/info")[1])["saplingWithdrawOnly"]["active"])
         time.sleep(0.5)
         self.assertEqual(self.calls("z_mergetoaddress"), [])
 
     def test_height_set_but_not_reached_changes_nothing(self):
-        self.node.withdraw_only = {"height": 535072, "nextblock": False}
-        self.node.blocks = 535000
+        self.node.withdraw_only = {"height": 536224, "nextblock": False}
+        self.node.blocks = 536152
         f = self.start(SWEEP_FROM=TADDR)
         for _ in range(100):           # the first sweep, before any payment holds the lock
             if self.calls("z_mergetoaddress"):
