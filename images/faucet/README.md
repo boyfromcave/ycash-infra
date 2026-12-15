@@ -35,6 +35,62 @@ cover the merge's fee (5,000 zat per input and per Sapling output), the cycle do
 nothing. It sweeps nothing on any chain but the testnet profile it is set to. Empty `SWEEP_FROM`
 (the default) = off.
 
+**Sapling withdraw-only (testnet mode).** From a network's Sapling withdraw-only height (ycashd
+`doc/yugen-node.md`, "Sapling withdraw-only") no transaction may add value to Sapling. The faucet
+reads `getblockchaininfo.saplingWithdrawOnly` at every payment and sweep (no height is written here;
+a network without the height has no such field and nothing changes) and treats Sapling as closed
+from `nextblock`, or already `SAPLING_CLOSE_EARLY_BLOCKS` (10) blocks before the height, so a shield
+or sweep sent just before it cannot be mined across it. Once closed:
+
+- the sweep into Sapling stops (a merge into Sapling is a deposit). Instead, when at least
+  `CONSOLIDATE_MIN_COINS` (10) of `payTo`'s ripe coins are each below one payment, they are merged
+  transparent to transparent into the first `SWEEP_FROM` address (`AllowFullyTransparent`, the
+  sweep's coin rules), so that one payment's 50 inputs can cover it;
+- a transparent or post-quantum recipient is paid from the wallet's transparent coins:
+  `z_sendmany ANY_TADDR` (`AllowFullyTransparent`, `SWEEP_MIN_CONF` deep), with the coins chosen as
+  the sweep chooses them: no dust below `SWEEP_DUST_ZAT`, no coinbase, at most `SWEEP_MAX_INPUTS`,
+  the largest first, and enough to cover the payment and a fee bound. The fee bound is 500 zat per
+  ZIP 317 logical action, at least 3 actions (a post-quantum payee's 44-byte output and the 34-byte
+  P2PKH change), which is above what the default `-feepolicy=peroutput` charges too. Every other coin
+  at that depth is locked (`lockunspent`) around the send. The change goes to a fresh transparent
+  address of the wallet (ycashd without `-sendchangeback`), and `ANY_TADDR` spends it again, so
+  nothing is stranded and no node option is needed;
+- the payment falls back to the Sapling address (a withdrawal, still valid) only when nothing was
+  sent: those coins cannot cover it, the node's coin selection reports insufficient funds, or the
+  operation was cancelled;
+- any other outcome is **unknown**, on every path (Sapling too, before and after the height): an
+  operation that failed after it was built (the node records the transaction in its wallet before the
+  mempool accepts it, so it may still be broadcast), one that does not finish within
+  `OP_TIMEOUT_SECONDS` (300), any RPC or transport error while following it (an HTTP 503 from a full
+  work queue included), or no answer to the call itself. The request then
+  gets HTTP 202 (`"status": "unknown"`), counts against every limit as paid (it is never paid
+  twice), and `faucet_requests_total{kind="unsettled"}` counts it. While the operation may still run,
+  the held-back coins stay locked and no other transparent payment or consolidation is made, until
+  the operation is final, the node no longer knows it, or 30 minutes pass;
+- every coin the faucet locks (`lockunspent`, around a payment or a sweep) is written first to
+  `HELD_FILE` and removed once unlocked. The node's locks are in memory and outlive the faucet, so at
+  start the faucet lifts exactly the coins that file lists, never others, and not while the node
+  still runs an operation (`z_listoperationids` queued or executing: a node that outlived the faucet
+  may still run the payment). It tries again every probe cycle until it can. The node itself also
+  locks the coins of a running operation; those are never in the file. The x402 host mounts
+  `NET/x402/faucet` at `/state` (`HELD_FILE=/state/held.json`); the testnet chart uses its emptyDir
+  (`/tmp/faucet-held.json`, kept across a container restart). Empty `HELD_FILE` = not kept;
+- a Sapling recipient is paid from the Sapling address only (Sapling to Sapling stays valid). When
+  that address cannot cover one payment the request gets HTTP 409, checked before it takes the
+  rate-limit slot, with a plain-language reason that offers a post-quantum (`tqf…`/`tqs…`) or
+  transparent address instead. The visitor's limits are not used up, and
+  `faucet_requests_total{kind="refused"}` counts it;
+- nothing is shielded into Sapling (`z_shieldcoinbase` would be refused);
+- `/info` carries `saplingWithdrawOnly` (`height`, and `active`, the faucet's own state, so it turns
+  true with the early close, before the node's `nextblock`) and `saplingAvailable`. `available` also
+  counts what the transparent coins can pay in one transaction (the same rule, net of the fee bound).
+  The page says so, and `/metrics` adds `faucet_sapling_withdraw_only` and
+  `faucet_transparent_payable_zat`.
+
+To top the faucet up from then on, send to a transparent address of its wallet (`payTo`), or Sapling
+to Sapling into its Sapling address: a transparent or post-quantum wallet can no longer fund a
+Sapling address.
+
 The testnet mode pays testnet YEC only, never YED (users mint YED themselves). Its limits live in
 memory, so the chart runs one replica; a restart forgets the per-IP and per-address windows, which the
 daily cap still bounds. Its metrics (`faucet_balance_zat`, `faucet_paid_zat_total`,

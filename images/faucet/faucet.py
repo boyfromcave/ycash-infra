@@ -9,7 +9,14 @@ lightwallet chart renders it only when regtest.faucet.enabled. Its routes are li
 testnet: the public faucet of one Ycash testnet (charts/ycash-testnet faucet.enabled; workspace
 testnet plan §6.2). It pays a fixed amount of testnet YEC from the Sapling address of its own wallet
 node (restored from a recovery phrase the operator mounts as a Secret; this process never sees the
-phrase) and nothing else: no mining, no reorg, no node address, no free amounts. Per-IP and
+phrase) and nothing else: no mining, no reorg, no node address, no free amounts. From the node's
+Sapling withdraw-only height (getblockchaininfo.saplingWithdrawOnly.nextblock; no value may enter
+Sapling; SAPLING_CLOSE_EARLY_BLOCKS before it) it no longer sweeps or shields into Sapling: a
+transparent or post-quantum recipient is paid from the wallet's transparent coins first (ANY_TADDR,
+the coins chosen as the sweep chooses them, so change anywhere in the wallet is found again), then
+from the Sapling address; a Sapling recipient only from the Sapling address (Sapling to Sapling stays
+valid), and when that cannot cover a payment it is refused in plain words with a post-quantum
+(tqf…/tqs…) or transparent address offered instead. Per-IP and
 per-address windows, a daily cap, one payment at a time, and an optional proof-of-work challenge
 limit it; the node must report chain "test" (and FAUCET_PROFILE, when set) or nothing is paid. The
 routes are in testnet_route() below.
@@ -104,6 +111,26 @@ SWEEP_MAX_INPUTS = 50
 # A bound on the merge's fee, high enough for either -feepolicy: ZIP 317's 5,000 zat per logical action
 # (each input, and the two Sapling outputs the builder pads to). A sweep worth no more is not made.
 SWEEP_FEE_PER_ACTION_ZAT = 5000
+# Sapling withdraw-only (see the module doc): the faucet treats Sapling as closed this many blocks before
+# the node's height, so a shield or sweep it sends just before cannot be mined at or above it.
+SAPLING_CLOSE_EARLY_BLOCKS = int(os.environ.get("SAPLING_CLOSE_EARLY_BLOCKS", "10"))
+# The fee bound of a transparent payment from withdraw-only on, an upper bound under either -feepolicy:
+# Ycash ZIP 317 (src/zip317.h MARGINAL_FEE 500 per logical action, 2 grace actions; transparent actions
+# are max(input bytes / 150, output bytes / 34), rounded up) is 500 x max(3, inputs), since the outputs
+# are a post-quantum payee (44 bytes) and P2PKH change (34 bytes) = 78 bytes = 3 actions and a P2PKH input
+# is one; the default peroutput policy charges a flat 1,000 zat, which is lower.
+TRANSPARENT_FEE_PER_ACTION_ZAT = 500
+TRANSPARENT_OUTPUT_ACTIONS = 3
+# From withdraw-only on the sweep consolidates instead (t to t into the first SWEEP_FROM address): only
+# when at least this many coins below one payment are ripe, so the coins one payment can take grow.
+CONSOLIDATE_MIN_COINS = int(os.environ.get("CONSOLIDATE_MIN_COINS", "10"))
+# How long a payment's operation is waited for; after that its outcome is unknown (see Unsettled).
+OP_TIMEOUT_SECONDS = float(os.environ.get("OP_TIMEOUT_SECONDS", "300"))
+# A held-back coin set whose operation's outcome was unknown is unlocked once the operation is final, the
+# node no longer knows it, or after this long.
+PENDING_UNLOCK_SECONDS = 1800
+# a post-quantum coin (sq…/tq…/rq… then f or s): ANY_TADDR never spends one, so it is not counted
+PQ_COIN_RE = re.compile(r"^[str]q[fs]")
 
 
 def param_path(requested):
@@ -119,12 +146,45 @@ def param_path(requested):
 _auth = base64.b64encode(f"{RPC_USER}:{RPC_PASSWORD}".encode()).decode()
 _lock = threading.Lock()          # one acting request at a time, and the rate limit's clock
 _last_act = 0.0
-_counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0}
-_probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0}
+_counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0, "refused": 0, "unsettled": 0}
+_probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0,
+          "sapling_closed": 0, "sapling_wo_height": None, "t_balance": None}
 
 
 class RpcError(RuntimeError):
     pass
+
+
+class Refused(RuntimeError):
+    """A request the faucet answers with its own plain-language reason (HTTP 409), not a node error."""
+
+
+class OpFailed(RpcError):
+    """The node's operation ended failed (or cancelled: nothing_sent). A failure after the transaction was
+    built (a commit failure) may still have recorded it, so only a cancel or a coin-selection failure
+    (selection_failure) means nothing was sent."""
+
+    def __init__(self, msg, nothing_sent=False):
+        super().__init__(msg)
+        self.nothing_sent = nothing_sent
+
+
+class Unsettled(RpcError):
+    """A payment whose outcome is not known (the operation timed out, the node stopped answering while it
+    ran, or it failed after building): it is counted as paid against the limits, never retried."""
+
+    def __init__(self, msg, opid=None):
+        super().__init__(msg)
+        self.opid = opid
+
+
+SELECTION_FAILURE_RE = re.compile(r"\bInsufficient\b[^.]*\bfunds\b")
+
+
+def selection_failure(e):
+    """The node's coin selection found too little (InvalidFunds: "Insufficient funds: have …" or
+    "Insufficient transparent funds …"): nothing was built, nothing sent."""
+    return bool(SELECTION_FAILURE_RE.search(str(e)))
 
 
 def rpc(method, *params, timeout=120):
@@ -150,9 +210,11 @@ def wait_opid(opid, timeout=300):
             if st["status"] == "success":
                 return st["result"]["txid"]
             if st["status"] == "failed":
-                raise RpcError(str(st.get("error")))
+                raise OpFailed(str(st.get("error")))
+            if st["status"] == "cancelled":
+                raise OpFailed(f"operation {opid} cancelled", nothing_sent=True)
         time.sleep(1)
-    raise RpcError(f"operation {opid} timed out")
+    raise Unsettled(f"operation {opid} timed out", opid)
 
 
 def node_zaddr():
@@ -238,6 +300,8 @@ def probe():
             check_chain()
             _probe["chain_ok"] = 1
             _probe["balance"] = round(float(rpc("z_getbalance", source_address(), 1, timeout=30)) * 1e8)
+            if sapling_closed():
+                _probe["t_balance"] = transparent_capacity()
     except Exception as e:  # noqa: BLE001
         if MODE == "testnet":
             _probe["chain_ok"] = 0
@@ -245,9 +309,113 @@ def probe():
         log(f"probe failed: {e}")
 
 
+# Coins this process has locked (lockunspent) and not unlocked yet, persisted to HELD_FILE before each lock
+# (write-ahead) so that a run stopped mid-payment or mid-sweep has its locks lifted by the next one. The
+# node's locks are in memory and outlive the faucet; the node itself also locks the coins of a running
+# operation (LockSpendable), which this list never names. Empty HELD_FILE = not persisted.
+HELD_FILE = os.environ.get("HELD_FILE", "")
+_held = []
+_stale = []        # read from HELD_FILE at start: a previous run's locks, lifted once no operation runs
+
+
+def _save_held():
+    if not HELD_FILE:
+        return
+    try:
+        tmp = HELD_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(_held + [c for c in _stale if c not in _held], fh)
+        os.replace(tmp, HELD_FILE)
+    except OSError as e:
+        log(f"could not write {HELD_FILE}: {e}")
+
+
+def hold_coins(hold):
+    """lockunspent the coins, recorded in HELD_FILE first."""
+    _held.extend(c for c in hold if c not in _held)
+    _save_held()
+    rpc("lockunspent", False, hold, timeout=30)
+
+
+def _unlock(hold, what):
+    try:
+        rpc("lockunspent", True, hold, timeout=30)
+        freed = list(hold)
+    except RpcError as e:
+        # the node refuses the whole batch for one coin (a YED-locked outpoint): one by one, as unlock_stale
+        log(f"could not unlock {len(hold)} coin(s) held back {what} at once: {e}")
+        freed = []
+        for c in hold:
+            try:
+                rpc("lockunspent", True, [c], timeout=30)
+                freed.append(c)
+            except Exception as e1:  # noqa: BLE001
+                log(f"held-back coin {c['txid']}:{c['vout']} not unlocked: {e1}")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not unlock {len(hold)} coin(s) held back {what}: {e}")
+        return False
+    _held[:] = [c for c in _held if c not in freed]
+    _save_held()
+    return len(freed) == len(hold)
+
+
+def load_stale():
+    """At start: the coins a previous run recorded as locked."""
+    global _stale
+    if not HELD_FILE or not os.path.exists(HELD_FILE):
+        return
+    try:
+        with open(HELD_FILE) as fh:
+            _stale = [{"txid": str(c["txid"]), "vout": int(c["vout"])} for c in json.load(fh)]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log(f"could not read {HELD_FILE}: {e}")
+
+
+def unlock_stale():
+    """Unlock exactly the coins a previous run left locked (load_stale), but not while the node runs an
+    operation (z_listoperationids queued or executing): a node that outlived the faucet may still run
+    the payment those locks were made for. Retried every prober cycle until done. Returns how many."""
+    global _stale
+    if not _stale:
+        return 0
+    if rpc("z_listoperationids", "queued", timeout=30) or rpc("z_listoperationids", "executing", timeout=30):
+        return 0
+    stale, done = list(_stale), 0
+    try:
+        rpc("lockunspent", True, stale, timeout=30)
+        done = len(stale)
+    except RpcError:
+        for c in stale:          # one by one: a coin the wallet no longer knows is refused alone
+            try:
+                rpc("lockunspent", True, [c], timeout=30)
+                done += 1
+            except RpcError as e:
+                log(f"stale lock {c['txid']}:{c['vout']} not lifted: {e}")
+    _stale = []
+    _save_held()
+    log(f"lifted {done} lock(s) a previous run left")
+    return done
+
+
 def prober():
     while True:
         probe()
+        # the held-coin lists (_held, _stale, _pending) and HELD_FILE change only under _lock, as in a
+        # payment or a sweep: lifting locks mid-sweep would let z_mergetoaddress take coins it was not
+        # planned to take. Busy: next cycle.
+        if _lock.acquire(blocking=False):
+            try:
+                if MODE == "testnet":
+                    try:
+                        unlock_stale()
+                    except Exception as e:  # noqa: BLE001
+                        log(f"could not lift stale locks: {e}")
+                try:
+                    settle_pending()
+                except Exception as e:  # noqa: BLE001
+                    log(f"settling held-back coins failed: {e}")
+            finally:
+                _lock.release()
         try:
             maybe_sweep()
         except Exception as e:  # noqa: BLE001
@@ -398,7 +566,62 @@ def check_chain():
         raise RpcError(f"the node reports chain {info.get('chain')!r}, not test: refusing to pay")
     if FAUCET_PROFILE and info.get("testnetprofile") != FAUCET_PROFILE:
         raise RpcError(f"the node is on testnet profile {info.get('testnetprofile')!r}, not {FAUCET_PROFILE!r}: refusing to pay")
+    # Sapling withdraw-only (ycashd doc/yugen-node.md): present only where the network has the height;
+    # nextblock = the next block is at or above it, so nothing may add value to Sapling any more
+    wo = info.get("saplingWithdrawOnly") or {}
+    early = wo.get("height") is not None and info.get("blocks") is not None and \
+        int(info["blocks"]) + 1 >= int(wo["height"]) - SAPLING_CLOSE_EARLY_BLOCKS
+    closed = 1 if (wo.get("nextblock") or early) else 0
+    if closed and not _probe["sapling_closed"]:
+        log(f"Sapling is withdraw-only from height {wo.get('height')}: no sweep or shielding into Sapling; "
+            "transparent and post-quantum requests are paid from the wallet's transparent coins first, Sapling ones while the Sapling address lasts")
+    _probe["sapling_closed"], _probe["sapling_wo_height"] = closed, wo.get("height")
     return info
+
+
+def sapling_closed():
+    """The next block is at or above the Sapling withdraw-only height (as the last check_chain saw it)."""
+    return bool(_probe["sapling_closed"])
+
+
+def coin_zat(c):
+    return int(c["amountZat"]) if "amountZat" in c else round(float(c["amount"]) * 1e8)
+
+
+def transparent_fee(n_inputs):
+    return TRANSPARENT_FEE_PER_ACTION_ZAT * max(TRANSPARENT_OUTPUT_ACTIONS, n_inputs)
+
+
+def transparent_coins():
+    """The wallet's transparent coins a payment may take, largest first (the sweep's rules: at least
+    SWEEP_MIN_CONF deep, not dust, not coinbase, not locked, not post-quantum, at most SWEEP_MAX_INPUTS),
+    and every other free coin at that depth (to lock around the payment)."""
+    coins = rpc("listunspent", SWEEP_MIN_CONF, 9999999, timeout=30)
+    locked = {(c["txid"], c["vout"]) for c in rpc("listlockunspent", timeout=30)}
+    free = [c for c in coins if (c["txid"], c["vout"]) not in locked and not c.get("generated")
+            and c.get("spendable", True) and not PQ_COIN_RE.match(c.get("address", ""))]
+    ripe = sorted((c for c in free if coin_zat(c) >= SWEEP_DUST_ZAT), key=coin_zat, reverse=True)[:SWEEP_MAX_INPUTS]
+    return ripe, free
+
+
+def transparent_capacity():
+    """The largest payment the transparent coins can make in one transaction, net of its fee bound."""
+    ripe, _ = transparent_coins()
+    return max(0, sum(coin_zat(c) for c in ripe) - transparent_fee(len(ripe)))
+
+
+def transparent_plan(zat):
+    """The fewest of the largest coins that cover zat and the fee bound, and the coins to hold back; None
+    when they cannot."""
+    ripe, free = transparent_coins()
+    take, total = [], 0
+    for c in ripe:
+        take.append(c)
+        total += coin_zat(c)
+        if total >= zat + transparent_fee(len(take)):
+            taken = {(t["txid"], t["vout"]) for t in take}
+            return take, [{"txid": c["txid"], "vout": c["vout"]} for c in free if (c["txid"], c["vout"]) not in taken]
+    return None
 
 
 def source_address():
@@ -433,10 +656,11 @@ def classify(addr):
     raise ValueError(f"not a transparent, post-quantum or Sapling address of {NETWORK_NAME}")
 
 
-def sweep_plan():
+def sweep_plan(below_zat=None):
     """The coins of SWEEP_FROM a sweep takes (at least SWEEP_MIN_CONF deep, not dust, not coinbase, not
-    locked by anyone, the largest SWEEP_MAX_INPUTS), and the others it must keep the merge from taking
-    (z_mergetoaddress takes every unlocked coin of an address, so they are locked around it)."""
+    locked by anyone, below below_zat when given, the largest SWEEP_MAX_INPUTS), and the others it must
+    keep the merge from taking (z_mergetoaddress takes every unlocked coin of an address, so they are
+    locked around it)."""
     coins = rpc("listunspent", 0, 9999999, SWEEP_FROM, timeout=30)
     locked = {(c["txid"], c["vout"]) for c in rpc("listlockunspent", timeout=30)}
 
@@ -445,7 +669,8 @@ def sweep_plan():
 
     free = [c for c in coins if (c["txid"], c["vout"]) not in locked and not c.get("generated")]
     ripe = sorted((c for c in free if c.get("spendable", True) and int(c.get("confirmations", 0)) >= SWEEP_MIN_CONF
-                   and zat(c) >= SWEEP_DUST_ZAT), key=zat, reverse=True)[:SWEEP_MAX_INPUTS]
+                   and zat(c) >= SWEEP_DUST_ZAT and (below_zat is None or zat(c) < below_zat)),
+                  key=zat, reverse=True)[:SWEEP_MAX_INPUTS]
     taken = {(c["txid"], c["vout"]) for c in ripe}
     hold = [{"txid": c["txid"], "vout": c["vout"]} for c in free if (c["txid"], c["vout"]) not in taken]
     return ripe, sum(zat(c) for c in ripe), hold
@@ -467,41 +692,165 @@ def maybe_sweep(now=None):
     try:
         _last_sweep = now
         check_chain()
-        ripe, total, hold = sweep_plan()
-        if not ripe or total < SWEEP_MIN_ZAT or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
-            return None
+        if sapling_closed():
+            # a merge into Sapling is a deposit, refused from the withdraw-only height. Instead the small
+            # payTo coins (each below one payment) are consolidated t to t into the first SWEEP_FROM address,
+            # so that pay_transparent's 50 inputs cover a payment; payTo's coins otherwise stay where they are
+            if _pending:
+                return None
+            ripe, total, hold = sweep_plan(below_zat=AMOUNT_ZAT)
+            if len(ripe) < max(2, CONSOLIDATE_MIN_COINS) or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
+                return None
+            dest, policy, what = SWEEP_FROM[0], "AllowFullyTransparent", "consolidated"
+        else:
+            ripe, total, hold = sweep_plan()
+            if not ripe or total < SWEEP_MIN_ZAT or total <= SWEEP_FEE_PER_ACTION_ZAT * (len(ripe) + 2):
+                return None
+            dest, policy, what = source_address(), "AllowRevealedSenders", "swept"
         # the coins the sweep must not take (too young, dust, beyond the limit) are locked for the
         # merge and unlocked after it; coins someone else locked are left as they are
         try:
             if hold:
-                rpc("lockunspent", False, hold, timeout=30)
-            r = rpc("z_mergetoaddress", SWEEP_FROM, source_address(), None, len(ripe), 0, "", "AllowRevealedSenders", timeout=60)
+                hold_coins(hold)
+            r = rpc("z_mergetoaddress", SWEEP_FROM, dest, None, len(ripe), 0, "", policy, timeout=60)
             txid = wait_opid(r["opid"])
         finally:
             if hold:
-                try:
-                    rpc("lockunspent", True, hold, timeout=30)
-                except RpcError as e:
-                    log(f"sweep: could not unlock {len(hold)} coin(s) it held back: {e}")
+                _unlock(hold, "by the sweep")
         zat = round(float(r.get("mergingTransparentValue", 0)) * 1e8)
-        _swept_total += zat
-        log(f"swept {zat / 1e8:.8f} YEC ({r.get('mergingUTXOs', len(ripe))} coins) from {', '.join(SWEEP_FROM)} into the faucet in {txid}")
+        if what == "swept":
+            _swept_total += zat
+        log(f"{what} {zat / 1e8:.8f} YEC ({r.get('mergingUTXOs', len(ripe))} coins) from {', '.join(SWEEP_FROM)} into {dest} in {txid}")
         return txid
     finally:
         _lock.release()
 
 
+SAPLING_CLOSED_MESSAGE = (
+    "This faucet cannot pay Sapling addresses (ytestsapling1…) right now: from block {height} this test "
+    "network no longer accepts deposits into Sapling (Sapling to Sapling still works), and the faucet's "
+    "Sapling coins are too low for one more payment. Please paste a post-quantum address (tqf…/tqs…) or a "
+    "transparent address from your wallet instead.")
+
+
+def _pay_from(src, addr, kind, yec, minconf, policy):
+    """z_sendmany and its operation, on every path (Sapling and transparent). Raises RpcError only when
+    nothing was sent: the call itself refused (an RPC error answer), or the operation was cancelled or its
+    coin selection found too little (OpFailed). Everything else is Unsettled: the call may have reached
+    the node but no answer came; or, once the operation exists, any error while following it (a timeout,
+    an RPC or transport error from z_getoperationstatus) or a failure after the transaction was built
+    (CommitTransaction records it in the wallet before mempool acceptance, so it may be rebroadcast)."""
+    try:
+        r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], minconf, None, policy)
+    except RpcError:
+        raise
+    except Exception as e:  # a transport error: the node may have taken the call
+        raise Unsettled(f"z_sendmany from {src}: {e}") from e
+    opid = r if isinstance(r, str) else r.get("opid")
+    try:
+        txid = wait_opid(opid, timeout=OP_TIMEOUT_SECONDS)
+    except Unsettled:
+        raise
+    except OpFailed as e:
+        if e.nothing_sent or selection_failure(e):
+            raise
+        raise Unsettled(f"z_sendmany from {src} failed after it was built: {e}", opid) from e
+    except Exception as e:  # RpcError or transport error while the operation may run
+        raise Unsettled(f"z_sendmany from {src}: following {opid}: {e}", opid) from e
+    log(f"paid {yec} YEC ({kind}) from {src} in {txid}")
+    return txid
+
+
+# Coins held back around a transparent payment whose outcome was unknown: {"opid", "hold", "since"}. While
+# any is pending, no other transparent payment or consolidation is made (they could pick the same coins).
+_pending = []
+
+
+def settle_pending(now=None):
+    """Unlock the coins held back for an unknown-outcome payment once its operation is final, the node no
+    longer knows it (a restart), or after PENDING_UNLOCK_SECONDS."""
+    now = time.time() if now is None else now
+    for p in list(_pending):
+        done = now - p["since"] > PENDING_UNLOCK_SECONDS or p["opid"] is None and now - p["since"] > OP_TIMEOUT_SECONDS
+        if not done and p["opid"] is not None:
+            st = rpc("z_getoperationstatus", [p["opid"]], timeout=30)
+            done = not st or st[0].get("status") in ("success", "failed", "cancelled")
+        if done and (not p["hold"] or _unlock(p["hold"], "for an unsettled payment")):
+            _pending.remove(p)
+            log(f"settled the held-back coins of operation {p['opid']}")
+
+
+def pay_transparent(addr, kind, zat):
+    """From withdraw-only on: pay a transparent or post-quantum recipient from the wallet's transparent
+    coins (z_sendmany ANY_TADDR, the coins of transparent_plan, the others locked around it; the change
+    goes to a transparent address of the wallet, which ANY_TADDR spends again). None when nothing was sent
+    and Sapling may pay instead: the coins cannot cover it, the node's selection found too little, or the
+    operation was cancelled. Any other failure raises (Unsettled when the outcome is unknown; then the
+    held-back coins stay locked until settle_pending)."""
+    if _pending:
+        return None
+    plan = transparent_plan(zat)
+    if plan is None:
+        return None
+    _take, hold = plan
+    keep_locked = False
+    try:
+        if hold:
+            hold_coins(hold)
+        try:
+            return _pay_from("ANY_TADDR", addr, kind, zat / 1e8, SWEEP_MIN_CONF, "AllowFullyTransparent")
+        except OpFailed as e:   # _pay_from raises it only when nothing was sent
+            log(f"transparent payment not made, paying from Sapling instead: {e}")
+            return None
+        except Unsettled as e:
+            if e.opid is not None or hold:
+                _pending.append({"opid": e.opid, "hold": hold, "since": time.time()})
+                keep_locked = True
+            raise
+        except RpcError as e:
+            if selection_failure(e):
+                log(f"transparent payment not made, paying from Sapling instead: {e}")
+                return None
+            raise
+    finally:
+        if hold and not keep_locked:
+            _unlock(hold, "from a payment")
+
+
+def check_payable(kind):
+    """From withdraw-only on, before the request takes the rate-limit slot: a Sapling recipient needs the
+    Sapling address to cover one payment, else the plain-language refusal."""
+    if sapling_closed() and kind == "sapling" and private_balance(source_address()) < AMOUNT_ZAT / 1e8 + 0.001:
+        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
+
+
 def testnet_pay(addr, kind, zat):
-    """z_sendmany from the faucet's Sapling address; shields the wallet's coinbase first when short."""
+    """z_sendmany from the faucet's Sapling address; shields the wallet's coinbase first when short.
+    From the Sapling withdraw-only height nothing is shielded or swept into Sapling: a transparent or
+    post-quantum recipient is paid from the wallet's transparent coins (pay_transparent) when they cover
+    it, else from the Sapling address; a Sapling recipient only from the Sapling address (vb > 0: a
+    withdrawal, valid), refused in plain words when it is too low (check_payable)."""
     src = source_address()
     yec = zat / 1e8
-    ensure_private(src, yec + 0.001)
+    need = yec + 0.001
     # a post-quantum recipient is a transparent (TX_PQPKH) output, revealed like a t-address
     policy = "FullPrivacy" if kind == "sapling" else "AllowRevealedRecipients"
-    r = rpc("z_sendmany", src, [{"address": addr, "amount": f"{yec:.8f}"}], 1, None, policy)
-    txid = wait_opid(r if isinstance(r, str) else r.get("opid"))
-    log(f"paid {yec} YEC ({kind}) in {txid}")
-    return txid
+    if not sapling_closed():
+        try:
+            ensure_private(src, need)
+        except Unsettled as e:   # a shield whose outcome is unknown: nothing was paid yet
+            raise RpcError(f"shielding: {e}") from e
+        return _pay_from(src, addr, kind, yec, 1, policy)
+    if kind != "sapling":
+        txid = pay_transparent(addr, kind, zat)
+        if txid:
+            return txid
+    if private_balance(src) >= need:
+        return _pay_from(src, addr, kind, yec, 1, policy)
+    if kind == "sapling":
+        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
+    raise RpcError("short: neither the transparent coins nor the Sapling address can cover a payment (Sapling is "
+                   "withdraw-only: fund the faucet at a transparent address of its wallet, or Sapling to Sapling)")
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -558,6 +907,9 @@ class H(http.server.BaseHTTPRequestHandler):
             except (ValueError, KeyError) as e:
                 _counters["errors"] += 1
                 return self._send(400, f"{e}")
+            except Refused as e:
+                _counters["refused"] += 1
+                return self._send(409, f"{e}")
             except Exception as e:  # noqa: BLE001
                 # the node's error stays in the log; the caller gets a generic answer
                 _counters["errors"] += 1
@@ -653,9 +1005,12 @@ class H(http.server.BaseHTTPRequestHandler):
                       "# TYPE faucet_paid_zat_24h gauge", f"faucet_paid_zat_24h {_cap.total(now)}",
                       "# TYPE faucet_daily_cap_zat gauge", f"faucet_daily_cap_zat {DAILY_CAP_ZAT}",
                       "# TYPE faucet_amount_zat gauge", f"faucet_amount_zat {AMOUNT_ZAT}",
-                      "# TYPE faucet_swept_zat_total counter", f"faucet_swept_zat_total {_swept_total}"]
+                      "# TYPE faucet_swept_zat_total counter", f"faucet_swept_zat_total {_swept_total}",
+                      "# TYPE faucet_sapling_withdraw_only gauge", f"faucet_sapling_withdraw_only {_probe['sapling_closed']}"]
             if _probe["balance"] is not None:
                 lines += ["# TYPE faucet_balance_zat gauge", f"faucet_balance_zat {_probe['balance']}"]
+            if _probe["sapling_closed"] and _probe["t_balance"] is not None:
+                lines += ["# TYPE faucet_transparent_payable_zat gauge", f"faucet_transparent_payable_zat {_probe['t_balance']}"]
         return self._send(200, "\n".join(lines) + "\n", "text/plain; version=0.0.4")
 
     def testnet_route(self, path, q):
@@ -673,13 +1028,18 @@ class H(http.server.BaseHTTPRequestHandler):
         if path == "/metrics":
             return self._metrics()
         if path == "/info":
-            if _probe["height"] is None:
+            if _probe["height"] is None or _probe["balance"] is None or (_probe["sapling_closed"] and _probe["t_balance"] is None):
                 probe()
+            sapling_ok = (_probe["balance"] or 0) >= AMOUNT_ZAT + (100000 if _probe["sapling_closed"] else 0)
+            any_ok = sapling_ok or (bool(_probe["sapling_closed"]) and (_probe["t_balance"] or 0) >= AMOUNT_ZAT)
             return self._json(200, {"mode": "testnet", "network": NETWORK_NAME, "tip": _probe["height"],
                                     "amountZat": AMOUNT_ZAT, "powBits": POW_BITS,
                                     "perIp": {"limit": PER_IP_LIMIT, "windowSeconds": PER_IP_WINDOW},
                                     "perAddress": {"limit": PER_ADDR_LIMIT, "windowSeconds": PER_ADDR_WINDOW},
-                                    "available": bool(_probe["chain_ok"]) and (_probe["balance"] or 0) >= AMOUNT_ZAT,
+                                    "available": bool(_probe["chain_ok"]) and any_ok,
+                                    "saplingAvailable": bool(_probe["chain_ok"]) and sapling_ok,
+                                    "saplingWithdrawOnly": {"height": _probe["sapling_wo_height"],
+                                                            "active": bool(_probe["sapling_closed"])},
                                     "params": PARAMS_ENABLED})
         if path == "/challenge":
             return self._json(200, {"challenge": new_challenge() if POW_BITS > 0 else "", "bits": POW_BITS})
@@ -718,14 +1078,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self._send(429, f"retry in {wait:.0f} s", extra=[("Retry-After", str(int(wait) + 1))])
             check_chain()
             kind = classify(addr)
+            check_payable(kind)
             _last_act = time.time()
             _counters["acts"] += 1
-            txid = testnet_pay(addr, kind, AMOUNT_ZAT)
+            try:
+                txid = testnet_pay(addr, kind, AMOUNT_ZAT)
+            except Unsettled as e:
+                txid = None
+                log(f"payment to {addr} unsettled, counted as paid: {e}")
             now = time.time()
             _ip_windows.record(ip, now)
             _addr_windows.record(addr, now)
             _cap.record(AMOUNT_ZAT, now)
             _paid_total += AMOUNT_ZAT
+            if txid is None:
+                _counters["unsettled"] += 1
+                return self._json(202, {"status": "unknown", "amountZat": AMOUNT_ZAT, "kind": kind,
+                                        "message": "The payment was handed to the node, but its outcome is not known yet. "
+                                                   "Check your wallet in a few minutes; this request counts against the limits."})
             return self._json(200, {"txid": txid, "amountZat": AMOUNT_ZAT, "kind": kind})
         finally:
             _lock.release()
@@ -742,6 +1112,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if MODE == "testnet":
+        load_stale()   # before any payment or sweep can rewrite HELD_FILE
     threading.Thread(target=prober, daemon=True).start()
     if MODE == "testnet":
         log(f"listening on :{PORT} (node {RPC_URL}, {NETWORK_NAME}, {AMOUNT_ZAT} zat a payment, "
