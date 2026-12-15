@@ -1,7 +1,7 @@
 # faucet-image: build the testnet faucet image (images/faucet) and push it to
 # ghcr.io/<owner>/ycash-faucet:<sha12>, with build provenance. The x402 host (infra/testnet-seeds/nodes
 # with a network's `x402`) runs it in FAUCET_MODE=testnet beside its node; charts/ycash-testnet's
-# faucet takes it by digest as well. It runs only when started by hand, from upgrade/vault.
+# faucet takes it by digest as well. It runs only when started by hand, from upgrade/vault or upgrade/pqready.
 #
 # In plain words: the fast testnet's faucet gives a fixed, small amount of worthless testnet YEC to
 # anyone who asks, within per-visitor and daily limits. This job makes its container, in public from
@@ -17,7 +17,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.ref == 'refs/heads/upgrade/vault'
+    # Dispatched from upgrade/vault, or from upgrade/pqready (the line from 6.25.0-beta6, pqready plan PQ-D21).
+    if: github.ref == 'refs/heads/upgrade/vault' || github.ref == 'refs/heads/upgrade/pqready'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
