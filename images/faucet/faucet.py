@@ -391,15 +391,22 @@ def prober():
         load_stale()
     while True:
         probe()
-        if MODE == "testnet":
+        # the held-coin lists (_held, _stale, _pending) and HELD_FILE change only under _lock, as in a
+        # payment or a sweep: lifting locks mid-sweep would let z_mergetoaddress take coins it was not
+        # planned to take. Busy: next cycle.
+        if _lock.acquire(blocking=False):
             try:
-                unlock_stale()
-            except Exception as e:  # noqa: BLE001
-                log(f"could not lift stale locks: {e}")
-        try:
-            settle_pending()
-        except Exception as e:  # noqa: BLE001
-            log(f"settling held-back coins failed: {e}")
+                if MODE == "testnet":
+                    try:
+                        unlock_stale()
+                    except Exception as e:  # noqa: BLE001
+                        log(f"could not lift stale locks: {e}")
+                try:
+                    settle_pending()
+                except Exception as e:  # noqa: BLE001
+                    log(f"settling held-back coins failed: {e}")
+            finally:
+                _lock.release()
         try:
             maybe_sweep()
         except Exception as e:  # noqa: BLE001
