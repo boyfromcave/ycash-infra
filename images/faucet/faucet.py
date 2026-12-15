@@ -340,12 +340,23 @@ def hold_coins(hold):
 def _unlock(hold, what):
     try:
         rpc("lockunspent", True, hold, timeout=30)
+        freed = list(hold)
+    except RpcError as e:
+        # the node refuses the whole batch for one coin (a YED-locked outpoint): one by one, as unlock_stale
+        log(f"could not unlock {len(hold)} coin(s) held back {what} at once: {e}")
+        freed = []
+        for c in hold:
+            try:
+                rpc("lockunspent", True, [c], timeout=30)
+                freed.append(c)
+            except Exception as e1:  # noqa: BLE001
+                log(f"held-back coin {c['txid']}:{c['vout']} not unlocked: {e1}")
     except Exception as e:  # noqa: BLE001
         log(f"could not unlock {len(hold)} coin(s) held back {what}: {e}")
         return False
-    _held[:] = [c for c in _held if c not in hold]
+    _held[:] = [c for c in _held if c not in freed]
     _save_held()
-    return True
+    return len(freed) == len(hold)
 
 
 def load_stale():
@@ -387,8 +398,6 @@ def unlock_stale():
 
 
 def prober():
-    if MODE == "testnet":
-        load_stale()
     while True:
         probe()
         # the held-coin lists (_held, _stale, _pending) and HELD_FILE change only under _lock, as in a
@@ -1103,6 +1112,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if MODE == "testnet":
+        load_stale()   # before any payment or sweep can rewrite HELD_FILE
     threading.Thread(target=prober, daemon=True).start()
     if MODE == "testnet":
         log(f"listening on :{PORT} (node {RPC_URL}, {NETWORK_NAME}, {AMOUNT_ZAT} zat a payment, "
