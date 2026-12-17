@@ -147,6 +147,16 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     <ul class="legend" id="l-yugen"></ul>
   </figure>
 
+  <section id="s-bundles" class="hidden" aria-labelledby="bundles-h">
+    <h2 id="bundles-h">Yugen bundles in recent blocks</h2>
+    <p>Each Yugen bundle mined in the last blocks: how many transfers it carries and how many the block applied. A
+      transfer mined on its own, outside a bundle, is counted as a single leaf.</p>
+    <div class="scroll"><table id="bundles"><caption class="vh">Yugen bundles and single-leaf transfers per recent block</caption>
+      <thead><tr><th scope="col">Block</th><th scope="col">Bundle</th><th scope="col" class="num">Transfers</th><th scope="col" class="num">Applied</th><th scope="col" class="num">Fees (YEC)</th><th scope="col" class="num">Single leaves</th></tr></thead>
+      <tbody id="bundlerows"></tbody></table></div>
+    <p id="bundlenone" class="hidden">No Yugen bundle or transfer in the last blocks.</p>
+  </section>
+
   <details>
     <summary>The charts' figures as a table</summary>
     <div class="scroll"><table id="data"><caption class="vh">YEC in each pool at evenly spaced blocks of the chosen range</caption>
@@ -166,11 +176,12 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       figure shown on its chart (1,000,000 YEC at its activation). The rows add up to the total supply.</p>
     <p><strong>Monitored</strong> is the node's word for "this figure is available". A node that is still building its index, or
       cannot build it, reports a pool as not monitored; the page then shows a dash, never a guess.</p>
-    <p><strong>Not shown:</strong> nothing here is about any address, transaction or person. The figures are sums over the
-      whole chain and cannot be broken down further on this page.</p>
+    <p><strong>Not shown:</strong> nothing here is about any address or person. The figures are sums over the whole chain;
+      the one per-transaction table, Yugen bundles, shows only what every node publishes about a bundle: its transaction,
+      its transfer count and its fees.</p>
     <p id="hist"></p>
   </section>
-  <footer>Figures as JSON: <a href="api/v1/current">current</a>, <a href="api/v1/series?last=1000">series</a>, <a href="api/v1/deltas">per-block changes</a>. 1 YEC = 100,000,000 zatoshis.</footer>
+  <footer>Figures as JSON: <a href="api/v1/current">current</a>, <a href="api/v1/series?last=1000">series</a>, <a href="api/v1/deltas">per-block changes</a>, <a href="api/v1/bundles">Yugen bundles</a>. 1 YEC = 100,000,000 zatoshis.</footer>
 </main>
 <script>
 "use strict";
@@ -435,7 +446,29 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     Array.prototype.forEach.call(document.querySelectorAll(".ranges button"), function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-range") === r)); });
     loadSeries();
   }
+  function renderBundles(d) {
+    if (d.activation == null) return;
+    $("s-bundles").classList.remove("hidden");
+    var tb = $("bundlerows"); clear(tb);
+    d.blocks.forEach(function (b) {
+      var rows = b.bundles.length ? b.bundles : [null];
+      rows.forEach(function (x, i) {
+        var tr = el("tr");
+        var th = el("th"); th.setAttribute("scope", "row"); if (i === 0) th.appendChild(blockLink(b.height)); tr.appendChild(th);
+        var td = el("td");
+        if (x) { var a = el("a", null, x.txid.slice(0, 16) + "…"); a.href = (state.cur && state.cur.links && state.cur.links.transaction || "/transaction/") + x.txid; td.appendChild(a); } else td.textContent = "–";
+        tr.appendChild(td);
+        tr.appendChild(el("td", "num", x ? group(x.transfers) : "–"));
+        tr.appendChild(el("td", "num", x ? group(x.applied) : "–"));
+        tr.appendChild(el("td", "num", x ? yec(x.feeZat) : "–"));
+        tr.appendChild(el("td", "num", i === 0 ? group(b.leafTransfers) : ""));
+        tb.appendChild(tr);
+      });
+    });
+    $("bundlenone").classList.toggle("hidden", d.blocks.length > 0);
+  }
   function refresh() {
+    getJSON("api/v1/bundles").then(renderBundles).catch(function () {});
     return getJSON("api/v1/current").then(function (c) {
       state.cur = c; state.fetchedAt = Date.now(); state.failed = false; renderCurrent();
       if (!c.ready) return;

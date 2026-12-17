@@ -228,7 +228,7 @@ class Rpc:
         return "Basic " + base64.b64encode(cred.encode()).decode()
 
     def __call__(self, method, *params, paced=False, timeout=30):
-        if method not in ("getblockchaininfo", "getblockhash", "getblock"):
+        if method not in ("getblockchaininfo", "getblockhash", "getblock", "yugen_getblockdata"):
             raise RpcError(f"{method}: not a call this service makes")
         with self.lock:
             if paced:
@@ -553,6 +553,53 @@ class Api:
         self.extra_lock = threading.Lock()
         self.cache = collections.OrderedDict()      # (tip hash, query) -> answer
         self.ondemand_calls = 0
+        self.bundle_cache = collections.OrderedDict()   # (height, hash) -> that block's bundles (final or not: keyed by hash)
+        self.bundle_lock = threading.Lock()
+
+    def _bundles_at(self, h, block_hash):
+        """One block's Yugen bundles from the node's yugen_getblockdata (B-RPC-2), cut to what the page
+        shows: the bundle's txid, its transfers, how many were applied, the fees. Cached by block hash."""
+        key = (h, block_hash)
+        with self.bundle_lock:
+            hit = self.bundle_cache.get(key)
+        if hit is not None:
+            return hit
+        d = self.rpc("yugen_getblockdata", h, timeout=10)
+        out = [{"txid": b["txid"], "transfers": int(b["transfers"]), "applied": int(b["applied"]),
+                "feeZat": int(b["fee_zat"]), "skippedFeeZat": int(b["skipped_fee_zat"])} for b in d.get("bundles", [])]
+        leaves = len(d.get("transfers", [])) - sum(b["applied"] for b in out)
+        row = {"height": h, "hash": block_hash, "bundles": out, "leafTransfers": max(0, leaves)}
+        with self.bundle_lock:
+            self.bundle_cache[key] = row
+            while len(self.bundle_cache) > 2_000:
+                self.bundle_cache.popitem(last=False)
+        return row
+
+    def bundles(self, q):
+        """The last `count` blocks (default 20, at most 100) from Yugen's activation: each block's bundles
+        and transfer counts, and how many Yugen transfers it took as single leaves."""
+        s = self.sampler
+        with s.lock:
+            tip = s.tip
+        if tip is None:
+            return 503, {"error": "the node has not answered yet"}
+        yh = s.upgrades.get("yugen")
+        if not isinstance(yh, int):
+            return 200, {"tip": tip.height, "activation": None, "blocks": []}
+        try:
+            n = max(1, min(100, int(q.get("count", "20"))))
+        except ValueError:
+            return 400, {"error": "count is a whole number"}
+        blocks = []
+        for h in range(tip.height, max(yh, tip.height - n + 1) - 1, -1):
+            try:
+                bh = tip.hash if h == tip.height else self.rpc("getblockhash", h, timeout=10)
+                r = self._bundles_at(h, bh)
+            except (RpcError, KeyError, ValueError, TypeError):
+                return 502, {"error": "the node did not answer for block %d" % h}
+            if r["bundles"] or r["leafTransfers"]:
+                blocks.append(r)
+        return 200, {"tip": tip.height, "activation": yh, "scanned": min(n, tip.height - yh + 1), "blocks": blocks}
 
     def row(self, h):
         r = self.store.get(h)
@@ -798,6 +845,9 @@ def make_handler(cfg, api, page, csp):
                 return self._send(code, body, cache="public, max-age=5" if code == 200 else "no-store")
             if name == "deltas":
                 code, body = api.deltas(q)
+                return self._send(code, body, cache="public, max-age=5" if code == 200 else "no-store")
+            if name == "bundles":
+                code, body = api.bundles(q)
                 return self._send(code, body, cache="public, max-age=5" if code == 200 else "no-store")
             if name == "status":
                 return self._send(200, api.status())

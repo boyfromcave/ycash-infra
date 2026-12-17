@@ -106,6 +106,14 @@ class Chain:
                 raise pools.RpcError("getblock: Block not found")
             return dict(self.pools_of(h, True), height=h, hash=self.hash(h), time=1_700_000_000 + 150 * h,
                         previousblockhash=self.hash(h - 1) if h else None)
+        if method == "yugen_getblockdata":
+            h = params[0]
+            if self.yugen is None or h < self.yugen:
+                raise pools.RpcError("yugen_getblockdata: below activation")
+            if h % 5 == 0:      # a bundle of three, two applied, and one single leaf
+                return {"height": h, "transfers": [{"txid": "aa"}, {"txid": "aa"}, {"txid": "bb"}],
+                        "bundles": [{"txid": "aa" * 32, "transfers": 3, "applied": 2, "fee_zat": 2000, "skipped_fee_zat": 1000}]}
+            return {"height": h, "transfers": [], "bundles": []}
         raise AssertionError(method)
 
     calls = calls_made = property(lambda self: len(self.log))
@@ -411,6 +419,38 @@ class Yugen(unittest.TestCase):
             self.assertTrue(c["checks"]["supply"]["holds"])
 
 
+class Bundles(unittest.TestCase):
+    def test_recent_bundles_and_leaves(self):
+        ch = Chain(1234, yugen=1200)
+        _, _, sm, api = service(ch)
+        sm.round()
+        code, d = api.bundles({"count": "12"})
+        self.assertEqual((code, d["activation"], d["scanned"]), (200, 1200, 12))
+        self.assertEqual([b["height"] for b in d["blocks"]], [1230, 1225])
+        self.assertEqual(d["blocks"][0]["bundles"], [{"txid": "aa" * 32, "transfers": 3, "applied": 2, "feeZat": 2000, "skippedFeeZat": 1000}])
+        self.assertEqual(d["blocks"][0]["leafTransfers"], 1)
+        n = ch.calls
+        api.bundles({"count": "12"})                     # cached by block hash: only the hashes are asked again
+        self.assertTrue(all(m == "getblockhash" for m, *_ in ch.log[n:]))
+
+    def test_no_yugen_no_calls(self):
+        ch = Chain(1234)
+        _, _, sm, api = service(ch)
+        sm.round()
+        n = ch.calls
+        self.assertEqual(api.bundles({})[1]["blocks"], [])
+        self.assertEqual(ch.calls, n)
+        self.assertEqual(api.bundles({"count": "x"})[0], 200)   # no activation: answered before count is read
+
+    def test_from_activation_only(self):
+        ch = Chain(1234, yugen=1232)
+        _, _, sm, api = service(ch)
+        sm.round()
+        code, d = api.bundles({"count": "100"})
+        self.assertEqual((code, d["scanned"]), (200, 3))
+        self.assertNotIn(1231, [a[1] for a in ch.log if a[0] == "yugen_getblockdata"])
+
+
 class Answers(unittest.TestCase):
     def setUp(self):
         self.ch = Chain(1234, vault=1000)
@@ -563,7 +603,7 @@ class OverHttp(unittest.TestCase):
         want = "Basic " + base64.b64encode(b"__cookie__:secret").decode()
         self.assertTrue(StubNode.seen)
         self.assertEqual({a for a, _ in StubNode.seen}, {want})
-        self.assertLessEqual({m for _, m in StubNode.seen}, {"getblockchaininfo", "getblockhash", "getblock"})
+        self.assertLessEqual({m for _, m in StubNode.seen}, {"getblockchaininfo", "getblockhash", "getblock", "yugen_getblockdata"})
         with self.assertRaises(pools.RpcError):
             self.rpc("sendrawtransaction", "00")
         with self.assertRaises(pools.RpcError):          # the node's error (HTTP 500) is an RpcError, not a crash
