@@ -48,19 +48,26 @@ import urllib.request
 ZAT = 100_000_000
 # One sample = these totals at one block, in zatoshis (None = the node did not report it there).
 # The disjoint pools: sprout, sapling, orchard, other (any further valuePools entry, such as
-# koganyd's lockbox), and the five parts of transparent: transparent_ecc, pq_slh_dsa + pq_falcon
-# (= transparent_pq), pq_channel, vault, vault_intent. vault_yed is the part of vault + vault_intent
+# koganyd's lockbox), and the parts of transparent: transparent_ecc, pq_slh_dsa + pq_falcon + pq_bonsai
+# + pq_other (= transparent_pq), pq_multisig, pq_channel, vault, vault_intent, transparent_other. vault_yed is the part of vault + vault_intent
 # under the YED module's tag. yugen is the Yugen shielded pool (valuePools id "yugen", ycashd
-# 6.23.0-beta5 on, present from its activation): it is last so that a sample stored before it was
-# added reads back with yugen = None, and such a sample at or above Yugen's activation is fetched
-# again (Sampler.missing).
+# 6.23.0-beta5 on, present from its activation). New fields are only ever added at the end, so that a
+# sample stored before one was added reads back with None there, and such a sample is fetched again
+# where the field can hold something (Sampler.missing).
+# The four last ones came with ycashd 6.25.0-beta7: pq_multisig is the node's pool of that id; pq_bonsai is
+# this page's name for the scheme-3 row of pq_by_scheme (the node has no such pool id); pq_other and
+# transparent_other take every scheme and pool id this page does not know, so that no amount is dropped
+# (unknown_entries gives their names).
 FIELDS = ("supply", "transparent", "sprout", "sapling", "orchard", "other",
           "transparent_ecc", "transparent_pq", "pq_channel", "vault", "vault_intent",
-          "pq_slh_dsa", "pq_falcon", "vault_yed", "yugen")
-SPLIT = FIELDS[6:-1]                    # from transparentPools: None where the index is not monitored
-TRANSPARENT_PARTS = ("transparent_ecc", "transparent_pq", "pq_channel", "vault", "vault_intent")
-PQ_PARTS = ("pq_slh_dsa", "pq_falcon")
-PQ_SCHEMES = {1: "pq_slh_dsa", 2: "pq_falcon"}
+          "pq_slh_dsa", "pq_falcon", "vault_yed", "yugen",
+          "pq_multisig", "pq_bonsai", "pq_other", "transparent_other")
+BETA7 = FIELDS[-4:]                     # zero, not None, where a node reports the split without them
+SPLIT = tuple(k for k in FIELDS[6:] if k != "yugen")                    # from transparentPools: None where the index is not monitored
+SPLIT_IDS = ("transparent_ecc", "transparent_pq", "pq_multisig", "pq_channel", "vault", "vault_intent")     # transparentPools.pools, by id
+TRANSPARENT_PARTS = SPLIT_IDS + ("transparent_other",)
+PQ_PARTS = ("pq_slh_dsa", "pq_falcon", "pq_bonsai", "pq_other")
+PQ_SCHEMES = {1: "pq_slh_dsa", 2: "pq_falcon", 3: "pq_bonsai"}
 YCASH_BRANCH, VAULT_BRANCH, YUGEN_BRANCH = "374d694f", "6d5b7a31", "59474e30"
 POOLS = ("transparent", "sprout", "sapling", "orchard", "yugen")     # the disjoint valuePools entries read by id
 SUPPLY_PARTS = POOLS + ("other",)
@@ -162,7 +169,7 @@ def parse_block(b):
         name = entry.get("id") if isinstance(entry, dict) else None
         if name in POOLS:
             put(name, entry)
-        elif name is not None:
+        else:
             put("other", entry, add=True)
     tp = b.get("transparentPools") if isinstance(b.get("transparentPools"), dict) else {}
     monitored = tp.get("monitored") is True
@@ -170,14 +177,17 @@ def parse_block(b):
         if v["transparent"] is None:            # ycash-dd: valuePools has no transparent entry
             put("transparent", tp.get("transparent") or {})
         for entry in tp.get("pools") or []:
-            if isinstance(entry, dict) and entry.get("id") in TRANSPARENT_PARTS:
-                put(entry["id"], entry)
+            known = isinstance(entry, dict) and entry.get("id") in SPLIT_IDS
+            put(entry["id"] if known else "transparent_other", entry, add=not known)
         for entry in tp.get("pq_by_scheme") or []:
-            if isinstance(entry, dict) and entry.get("pqscheme") in PQ_SCHEMES:
-                put(PQ_SCHEMES[entry["pqscheme"]], entry)
+            known = isinstance(entry, dict) and entry.get("pqscheme") in PQ_SCHEMES
+            put(PQ_SCHEMES[entry["pqscheme"]] if known else "pq_other", entry, add=not known)
         for entry in tp.get("vault_by_module") or []:
             if isinstance(entry, dict) and entry.get("module") == "YED":
                 put("vault_yed", entry)
+        for k in BETA7:                         # a node before beta7, or a network without the feature
+            if v[k] is None:
+                v[k] = 0
     put("supply", b.get("chainSupply") or {})
     if v["supply"] is None:                     # a node without chainSupply: the pools' sum
         parts = [v[k] for k in SUPPLY_PARTS if v[k] is not None]
@@ -188,6 +198,44 @@ def parse_block(b):
             v[k] = 0
     row = Row(int(b["height"]), str(b["hash"]), int(b["time"]), monitored, *[v[k] for k in FIELDS])
     return row, d
+
+
+def unknown_entries(b):
+    """The entries of a block answer that this page has no row for, with an amount: each `id` (the
+    node's id, or its scheme name), `partOf` (the field parse_block added it to) and `zat`."""
+    out = []
+
+    def add(part_of, entry, name):
+        z = zat_of(entry)
+        if z:
+            out.append({"id": str(name if name is not None else "unknown")[:60], "partOf": part_of, "zat": z})
+    for entry in b.get("valuePools") or []:
+        if isinstance(entry, dict) and entry.get("id") not in POOLS:
+            add("other", entry, entry.get("id"))
+    tp = b.get("transparentPools") if isinstance(b.get("transparentPools"), dict) else {}
+    if tp.get("monitored") is True:
+        for entry in tp.get("pools") or []:
+            if isinstance(entry, dict) and entry.get("id") not in SPLIT_IDS:
+                add("transparent_other", entry, entry.get("id"))
+        for entry in tp.get("pq_by_scheme") or []:
+            if isinstance(entry, dict) and entry.get("pqscheme") not in PQ_SCHEMES:
+                n = entry.get("pqscheme")
+                add("pq_other", entry, entry.get("pqschemename") or (None if n is None else f"scheme {n}"))
+    return out
+
+
+def before_beta7(row):
+    """Whether a stored sample was taken by an image that did not know the beta7 fields."""
+    return row.monitored and row.transparent_other is None
+
+
+def left_out(row):
+    """Whether such a sample's figures leave something out: the parts it has do not make up the totals."""
+    def short(parts, total):
+        vals = [getattr(row, p) for p in parts] + [getattr(row, total)]
+        return any(x is None for x in vals) or sum(vals[:-1]) != vals[-1]
+    return (short([k for k in SPLIT_IDS if k != "pq_multisig"], "transparent")
+            or short(("pq_slh_dsa", "pq_falcon"), "transparent_pq"))
 
 
 def checks(row):
@@ -355,6 +403,7 @@ class Sampler:
         self.lock = threading.Lock()
         self.tip = None              # the Row at the node's tip
         self.tip_deltas = None
+        self.tip_unknown = []
         self.chain = None
         self.upgrades = {}
         self.updated = 0.0           # when the node last answered
@@ -396,7 +445,8 @@ class Sampler:
         yh = self.upgrades.get("yugen")
         for h in self.wanted(tip_h):
             r = self.store.get(h)
-            if h not in seen and (r is None or (r.yugen is None and isinstance(yh, int) and h >= yh)):
+            if h not in seen and (r is None or (r.yugen is None and isinstance(yh, int) and h >= yh)
+                                  or (before_beta7(r) and left_out(r))):
                 seen.add(h)
                 out.append(h)
                 if limit and len(out) >= limit:
@@ -405,7 +455,8 @@ class Sampler:
 
     # ---- the node ------------------------------------------------------------------------------
     def fetch(self, block, paced):
-        """One block's Row (by height or hash). Its deltas are checked against the stored parent."""
+        """One block's Row (by height or hash), its deltas and its unknown entries. The deltas are
+        checked against the stored parent."""
         b = self.rpc("getblock", str(block), 1, paced=paced)
         row, deltas = parse_block(b)
         prev = self.store.get(row.height - 1)
@@ -414,7 +465,7 @@ class Sampler:
                 a, z, dz = getattr(prev, k), getattr(row, k), deltas[k]
                 if a is not None and z is not None and dz is not None and z - a != dz:
                     self.delta_mismatches += 1
-        return row, deltas
+        return row, deltas, unknown_entries(b)
 
     def validate(self, tip_h):
         """At start: the stored samples must be this node's chain. The lowest one and the highest
@@ -438,7 +489,7 @@ class Sampler:
         for h in self.store.between(tip_h + 1, 1 << 62):
             self.store.drop(h)
             self.reorg_drops += 1
-        row, deltas = self.fetch(tip_hash, paced=False)
+        row, deltas, unknown = self.fetch(tip_hash, paced=False)
         if row.height != tip_h:
             raise RpcError("the tip moved during the poll")
         self.fine_from = self.fine_start(tip_h)
@@ -456,12 +507,12 @@ class Sampler:
                 self.store.drop(h)
         self.store.compact()
         with self.lock:
-            self.tip, self.tip_deltas = row, deltas
+            self.tip, self.tip_deltas, self.tip_unknown = row, deltas, unknown
 
     def backfill(self, tip_h, limit):
         n = 0
         for h in self.missing(tip_h, limit):
-            row, _ = self.fetch(h, paced=True)
+            row, _, _ = self.fetch(h, paced=True)
             if row.height == h:
                 self.store.put(row)
             n += 1
@@ -563,21 +614,26 @@ class Api:
             yh = self.sampler.upgrades.get("yugen")
             if not isinstance(yh, int) or h < yh:
                 r = r._replace(yugen=0)
+        if r is not None and before_beta7(r) and not left_out(r):     # stored before beta7, and nothing is missing
+            r = r._replace(**dict.fromkeys(BETA7, 0))
         return r
 
     def current(self):
         s = self.sampler
         with s.lock:
-            tip = s.tip
+            tip, unknown = s.tip, s.tip_unknown
         now = time.time()
         if tip is None:
             return {"ready": False, "network": self.cfg.network_name, "error": "the node has not answered yet", "served": int(now)}
-        leaves = ("sapling", "sprout", "transparent_ecc", "pq_falcon", "pq_slh_dsa", "pq_channel", "vault", "vault_intent", "orchard", "yugen", "other")
+        leaves = ("sapling", "sprout", "transparent_ecc", "pq_falcon", "pq_slh_dsa", "pq_bonsai", "pq_other", "pq_multisig",
+                  "pq_channel", "vault", "vault_intent", "transparent_other", "orchard", "yugen", "other")
         labels = {"sapling": "Sapling", "sprout": "Sprout", "transparent_ecc": "Transparent (ECC)",
                   "pq_falcon": "Post-quantum Falcon (FN-DSA-512)", "pq_slh_dsa": "Post-quantum SLH-DSA (SLH-DSA-SHA2-128s)",
+                  "pq_bonsai": "Post-quantum Bonsai", "pq_other": "Other post-quantum schemes",
+                  "pq_multisig": "Post-quantum multisig (shared Falcon addresses)", "transparent_other": "Other transparent pools",
                   "pq_channel": "Post-quantum channels", "vault": "Vault (locked in vaults)",
                   "vault_intent": "Vault intents (released, waiting out their delay)", "orchard": "Orchard", "yugen": "Yugen", "other": "Other pools",
-                  "transparent": "Transparent, all kinds", "transparent_pq": "Post-quantum, both schemes",
+                  "transparent": "Transparent, all kinds", "transparent_pq": "Post-quantum, all schemes",
                   "vault_yed": "In vaults of the Yellowback (YED) module", "supply": "Total supply"}
 
         def entry(k):
@@ -593,6 +649,7 @@ class Api:
             "monitored": tip.monitored,
             "pools": [entry(k) for k in leaves],
             "aggregates": [entry(k) for k in ("transparent", "transparent_pq", "vault_yed", "supply")],
+            "unknown": [dict(e, yec=yec(e["zat"]), sharePercent=share(e["zat"], tip.supply)) for e in unknown],
             "checks": checks(tip),
             "upgrades": dict(s.upgrades),
             "yugenCapZat": self.cfg.yugen_cap or None,
@@ -662,7 +719,7 @@ class Api:
         if not complete:                            # a sparse grid: what the tiers hold in the range, if that is more
             hs = self.store.between(lo, to)
             hs = sorted(set(hs[::-(-len(hs) // mx) or 1]) | set(hs[-1:]))
-            held = [r for r in map(self.store.get, hs) if r is not None]
+            held = [r for r in map(self.row, hs) if r is not None]
             if len(held) > len(rows):
                 rows = held
         out = {"tip": tip.height, "from": lo, "to": to, "step": step, "points": len(rows), "complete": complete,
@@ -691,6 +748,7 @@ class Api:
             a, b = self.store.get(h - 1), self.store.get(h)
             if a is None or b is None:
                 continue
+            a, b = self.row(h - 1) or a, self.row(h) or b
             heights.append(h)
             times.append(b.time)
             for k in FIELDS:
