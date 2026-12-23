@@ -329,6 +329,8 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
   }
   // whether any block of the range has something in this pool
   function used(d, id) { return !!(d && d.pools[id]) && d.pools[id].some(function (z) { return z; }); }
+  // whether a sample of the range has the node's split but not this figure: it waits to be fetched again
+  function waits(d, id) { return !!(d && d.pools[id]) && d.pools[id].some(function (z, i) { return z == null && d.monitored[i]; }); }
   function draw(chart) {
     var svg = $(chart.svg), d = state.series; clear(svg);
     var cfg = Object.assign({}, chart, { series: chart.series.filter(function (s) { return !s.optional || used(d, s.id); }) });
@@ -422,7 +424,7 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
   function renderData() {
     var d = state.series, body = $("datarows"); clear(body);
     if (!d) return;
-    var head = $("datahead"), cols = COLS.filter(function (c) { return !c[2] || used(d, c[0]); });
+    var head = $("datahead"), cols = COLS.filter(function (c) { return !c[2] || used(d, c[0]) || waits(d, c[0]); });
     while (head.children.length > 2) head.removeChild(head.lastChild);
     cols.forEach(function (c) { var th = el("th", "num", c[1]); th.scope = "col"; head.appendChild(th); });
     var n = d.heights.length, want = Math.min(12, n), seen = {};

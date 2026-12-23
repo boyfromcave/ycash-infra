@@ -82,7 +82,8 @@ disagreements (0 on a healthy node).
 no pool of that name. A pool id or scheme the page does not know is never dropped: its amount is counted in
 `transparent_other`, `pq_other` or `other`, and the totals table shows it under the node's own name. A node
 before beta7 reports none of them: they are 0, their rows are hidden, and the sums hold. A sample stored by an
-older image is fetched again only where its figures leave something out.
+older image is fetched again only where its figures leave something out; until then the figures table keeps the
+columns concerned and shows a dash there.
 
 The field definitions are the node's (workspace `docs/plans/beta3/value-pools.md`): `vault` counts
 vault outputs and `vault_intent` YEC already released and waiting out its delay; `vault_yed` is the
