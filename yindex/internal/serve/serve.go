@@ -8,10 +8,13 @@ import (
 	"errors"
 	"log"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/boyfromcave/ycash-infra/yindex/internal/addr"
@@ -38,9 +41,9 @@ type Server struct {
 
 // DefaultMaxLag is 8 blocks, ten minutes at Ycash's 75 seconds a block. A new block puts the index 1
 // behind for one poll (2 seconds), a reorganisation as many as it replaces, plus one, for as long as
-// rewriting them takes; so 8 leaves room for either and for a node that was slow to answer. It must stay
-// under 10: YEW reads the last 10 blocks of its history again at every sync, so a transaction in a block
-// the index did not have yet is still found next time.
+// rewriting them takes; so 8 leaves room for either and for a node that was slow to answer. Keep it
+// under 10: a YEW that does not read heightKey reads only the last 10 blocks of its history again, which
+// finds a transaction in a block the index did not have yet.
 const DefaultMaxLag = 8
 
 // maxNodeSilence is how long the node's last height counts without a new answer. It is asked every 2
@@ -48,28 +51,43 @@ const DefaultMaxLag = 8
 // start of 45 seconds. After longer, the chain may have grown past what MaxLag allows and nobody here would know.
 const maxNodeSilence = 5 * time.Minute
 
-// fresh refuses when the index is too far behind the node to say what an address holds.
-func (s *Server) fresh(ctx context.Context) error {
+// heightKey is the trailer of every address answer: the block the index had read when it answered.
+// lightwalletd-dd sends the same one. A client that does not know it ignores it.
+const heightKey = "address-index-height"
+
+// stateHeight puts the index's height, read before the answer's rows, in the trailers. A reorganisation
+// in between can still take the last blocks away from the rows; YEW reads its last 10 blocks again.
+// The headers go out first: an answer without rows would otherwise carry the trailers in its HTTP
+// headers, where a browser page from another origin cannot read them.
+func stateHeight(ctx context.Context, tip int64) {
+	// Neither can fail in a server's call; without the height the client reads more blocks again.
+	_ = grpc.SetTrailer(ctx, metadata.Pairs(heightKey, strconv.FormatInt(tip, 10)))
+	_ = grpc.SendHeader(ctx, nil)
+}
+
+// fresh refuses when the index is too far behind the node to say what an address holds, and returns the
+// index's height otherwise.
+func (s *Server) fresh(ctx context.Context) (int64, error) {
 	var node int64
 	var answered time.Time
 	if s.NodeTip != nil {
 		node, answered = s.NodeTip()
 	}
 	if answered.IsZero() {
-		return status.Error(codes.Unavailable, "the address index cannot answer: it has not reached its node yet")
+		return 0, status.Error(codes.Unavailable, "the address index cannot answer: it has not reached its node yet")
 	}
 	if time.Since(answered) > maxNodeSilence {
-		return status.Errorf(codes.Unavailable, "the address index cannot answer: its node has not answered for %d minutes, try again later", int(maxNodeSilence.Minutes()))
+		return 0, status.Errorf(codes.Unavailable, "the address index cannot answer: its node has not answered for %d minutes, try again later", int(maxNodeSilence.Minutes()))
 	}
 	tip, err := s.Tip(ctx)
 	if err != nil {
 		log.Printf("serve: index tip: %v", err)
-		return status.Error(codes.Unavailable, "the address index cannot answer: its database does not answer")
+		return 0, status.Error(codes.Unavailable, "the address index cannot answer: its database does not answer")
 	}
 	if tip < 0 || node-tip > s.MaxLag {
-		return status.Errorf(codes.Unavailable, "the address index is still catching up: it is at block %d of %d, try again later", tip, node)
+		return 0, status.Errorf(codes.Unavailable, "the address index is still catching up: it is at block %d of %d, try again later", tip, node)
 	}
-	return nil
+	return tip, nil
 }
 
 // verdict is the node's last answer for one address version. It holds for every address of the
@@ -141,6 +159,7 @@ func (s *Server) verdict(ctx context.Context, version [3]byte, a string) *verdic
 // itself an address the address the client used. The request fails while the index is too far behind the
 // node, and for a Bonsai or multisig address also when the node does not know it or the index has not
 // read every block for it yet: "no coins" is only ever said of an address that was looked up.
+// When it succeeds the answer's trailers carry the index's height.
 func (s *Server) normalise(ctx context.Context, in []string) (keys []string, shown map[string]string, err error) {
 	keys = make([]string, 0, len(in))
 	shown = map[string]string{}
@@ -151,7 +170,8 @@ func (s *Server) normalise(ctx context.Context, in []string) (keys []string, sho
 		}
 		keys = append(keys, t)
 	}
-	if err := s.fresh(ctx); err != nil {
+	tip, err := s.fresh(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
 	for i, a := range in {
@@ -176,6 +196,7 @@ func (s *Server) normalise(ctx context.Context, in []string) (keys []string, sho
 			return nil, nil, status.Error(codes.Unavailable, "Bonsai and multisig addresses are not indexed yet: the index is still reading older blocks")
 		}
 	}
+	stateHeight(ctx, tip)
 	return keys, shown, nil
 }
 

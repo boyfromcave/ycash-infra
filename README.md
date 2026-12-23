@@ -175,15 +175,23 @@ answers "no coins" for one it did not look up:
 every address question, of every address form, fails with `Unavailable` and a text that names both heights: a fresh
 database or a restored backup would otherwise answer 0, or show spent coins as unspent. Eight blocks are ten
 minutes; a new block (1 behind, for at most one 2-second poll), a reorganisation of up to 7 blocks and a slow poll
-stay below it. Keep it under 10: YEW reads the last 10 blocks of its history again at every sync, which finds what a
-slightly late index left out. When the node is away `yindex` goes on with the last height it saw, for 5 minutes
+stay below it. When the node is away `yindex` goes on with the last height it saw, for 5 minutes
 after the node's last answer (a restart stays below; a chain without new blocks does not count, only a node that
 does not answer); then, and in a pod that never saw a height, it refuses everything. A `GetTaddressTxids` with
 an end past the node's height, however large, means "up to the newest block" and follows the same rule. YEW (web and
 mobile) stops the sync at this error, keeps the balance it had and shows the text; `yewd` reads its node and does not use `yindex`.
-Blocks mined in that time are missing from a history without an error. YEW reads the last 10 blocks again on
-every sync, so it misses history only if the index is 11 or more blocks behind the chain; it may be 8 behind already
-when the node falls silent. Balances recover by themselves.
+
+**An answer says how far the index was.** Every address answer carries the gRPC trailer `address-index-height`: the
+block the index had read when it answered (lightwalletd-dd sends the same trailer, with its own tip). Blocks mined
+while the index is behind are missing from a history without an error; YEW counts only blocks up to that height as
+read and reads the rest at a later sync, plus its last 10 blocks again for reorganisations. A client that does not
+know the trailer ignores it. It needs no change in the gateway: over gRPC-web it travels in the body.
+
+- Deploy this image before the YEW release that uses it. With an older image that YEW reads its last 40 blocks again
+  at every sync, enough for 8 blocks of lag and 5 minutes of silence at the defaults; do not raise
+  `yindex.maxLagBlocks` while older images or older YEW builds are in use.
+- A YEW without this change reads only its last 10 blocks again: it misses history if the index is 11 or more blocks
+  behind, and it may be 8 behind already when the node falls silent. Its balances recover by themselves.
 
 `/ready` means: Postgres answers and this pod has seen the node's height. "Behind" and "the node went
 away" are not part of it. All pods read the one index and ask the one node Service, so all would leave the Service
