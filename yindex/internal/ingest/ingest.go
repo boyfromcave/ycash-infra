@@ -27,7 +27,12 @@ type Index interface {
 	HashAt(ctx context.Context, h int64) (string, error)
 	Apply(ctx context.Context, b *rpc.Block) error
 	Rewind(ctx context.Context, h int64) error
+	NextRescan(ctx context.Context) (int64, error)
+	Rescan(ctx context.Context, b *rpc.Block) error
 }
+
+// rescanStep is how many stored blocks one step reads again: few enough that the tip stays fresh.
+const rescanStep = 200
 
 var (
 	_ Node  = (*rpc.Client)(nil)
@@ -123,6 +128,36 @@ func (g *Ingester) step(ctx context.Context) error {
 		g.Height = h
 		if h%1000 == 0 || h == nodeH {
 			log.Printf("ingest: at %d/%d %s", h, nodeH, b.Hash)
+		}
+	}
+	return g.rescan(ctx, nodeH)
+}
+
+// rescan reads again, lowest first, blocks that an older yindex stored without their Bonsai and
+// multisig outputs (schema.sql, blocks.pqforms). It returns at once when there are none.
+func (g *Ingester) rescan(ctx context.Context, nodeH int64) error {
+	for i := 0; i < rescanStep; i++ {
+		h, err := g.Store.NextRescan(ctx)
+		if err != nil || h < 0 || h > nodeH {
+			return err
+		}
+		ours, err := g.Store.HashAt(ctx, h)
+		if err != nil {
+			return err
+		}
+		theirs, err := g.RPC.BlockHash(ctx, h)
+		if err != nil || theirs != ours {
+			return err // a reorg: the next step rewinds
+		}
+		b, err := g.RPC.Block(ctx, ours)
+		if err != nil {
+			return err
+		}
+		if err := g.Store.Rescan(ctx, b); err != nil {
+			return err
+		}
+		if h%10000 == 0 || h == nodeH {
+			log.Printf("ingest: read block %d of %d again for Bonsai and multisig outputs", h, nodeH)
 		}
 	}
 	return nil

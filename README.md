@@ -83,7 +83,7 @@ The `ycashd` image is built from the workspace's `ycash6` tree as checked out, w
 (beta3) or 11 (beta4: the v2 coinbase price tag with a post-quantum payout key), and
 `lightwalletd-dd` built from the same `upgrade/vault` accepts it (`MinRPCVersion..KnownRPCVersion`:
 9..11 from beta4, 9..10 in beta3, exactly 9 before). The chart's arming Job accepts a node whose
-`rpcversion` is in `ycashd.rpcVersion..ycashd.rpcVersionMax`, by default 9..14, so no `--set` is
+`rpcversion` is in `ycashd.rpcVersion..ycashd.rpcVersionMax`, by default 9..15, so no `--set` is
 needed for these trees. For a lightwalletd-dd from before beta4 set `ycashd.rpcVersionMax=10`
 (before beta3, `9`; an `upgrade/vault` one from beta4, `11`); for an older line, both values to the
 number `make line` prints.
@@ -146,7 +146,23 @@ network, scheme and key hash). Since decision D-9 a post-quantum address is
 Base58Check(3-byte version ‖ keyHash), the version naming network, coin and scheme (`f` FN-DSA-512,
 `s` SLH-DSA-SHA2-128s); the pre-D-9 form (2-byte version ‖ scheme byte) is refused, a clean cut,
 and `yindex/internal/addr` checks every row of the node lines' shared vectors file. The old mainnet
-YED prefix `ye…` is refused, as the post-quantum node refuses it (D-Q-21). `lightwalletd-dd`'s own taddr methods
+YED prefix `ye…` is refused, as the post-quantum node refuses it (D-Q-21).
+
+**Bonsai and Falcon multisig addresses (beta7, node `rpcversion` 15).** `yindex` also takes the two plain-YEC
+forms `sqb…`/`tqb…`/`rqb…` (Bonsai, `20 <key hash> 53 c2`) and `sqk…`/`tqk…`/`rqk…` (multisig,
+`20 <policy hash> 52 c3`). Neither can hold YED; `ybb…`, `ybk…` and their test forms are refused. It never
+answers "no coins" for one it did not look up:
+- The index finds these outputs by their script, so they are kept even while the node is older than beta7 and
+  prints no address for them.
+- Before it answers, `yindex serve` asks its node with `validateaddress` whether the network has the form (Bonsai
+  needs a height). One answer per address version is kept for a minute, so a long list costs at most six calls. If
+  the node says no, the request fails with `InvalidArgument`; if it does not answer, with `Unavailable`.
+- **Migration:** blocks an older `yindex` stored are read again in the background, 200 per step, lowest first
+  (`blocks.pqforms`; the ingester logs its progress every 10,000 blocks). Until the last one is done the two forms
+  fail with `Unavailable`; every other address is answered throughout. Nothing is run by hand, and after a rollback
+  to an older image the blocks it wrote are read again the same way.
+
+`lightwalletd-dd`'s own taddr methods
 accept the same forms when it serves `--yellowback` (`frontend/service.go` `taddrOf`,
 `checkTaddress`), but the five address methods stay in `yindex.routes` so that address queries are
 answered from the index and never reach the node.
@@ -173,10 +189,10 @@ main repo dirs `../ycash6`, `../ycash-dd` and `../lightwalletd-dd` (override `YC
 `BRANCH=upgrade/quantum-vaults`, `LINE=vault` for `upgrade/vault`). `make line` checks that each
 tree's HEAD contains `BRANCH`, that the ycashd trees speak one rpcversion and that
 lightwalletd-dd accepts it (`RPC_VERSION=11` requires that number), and prints it. lightwalletd-dd
-accepts the node rpcversions `MinRPCVersion..KnownRPCVersion` (9..11 from beta4, 9..14 on
-`upgrade/pqready`), and the chart's arming Job refuses a node whose rpcversion is outside
-`ycashd.rpcVersion..ycashd.rpcVersionMax` (default 9..14: `upgrade/vault` trees speak 11 from beta4,
-10 in beta3, `upgrade/pqready` trees 14; for an older line set both to `make line`'s number). The node image needs
+accepts the node rpcversions `MinRPCVersion..KnownRPCVersion` (9..11 from beta4, 9..14 in
+beta6, 9..15 from beta7), and the chart's arming Job refuses a node whose rpcversion is outside
+`ycashd.rpcVersion..ycashd.rpcVersionMax` (default 9..15: `upgrade/vault` trees speak 11 from beta4,
+10 in beta3, `upgrade/pqready` trees 14, or 15 from beta7; for an older line set both to `make line`'s number). The node image needs
 `contrib/docker/ycashd/` (K0a) in the node tree; the first build is a full `zcutil/build.sh` and
 takes 1–2 h on a laptop (depends are cached in a Docker build-cache mount afterwards).
 

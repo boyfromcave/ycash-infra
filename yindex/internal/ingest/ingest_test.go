@@ -38,8 +38,24 @@ func (n *fakeNode) extend(from int64, tag string, count int) {
 
 // fakeIndex records every Apply and Rewind, and keeps the hash chain the store would hold.
 type fakeIndex struct {
-	hashes []string
-	log    []string
+	hashes  []string
+	log     []string
+	waiting []int64 // blocks an older yindex stored, lowest first
+}
+
+func (s *fakeIndex) NextRescan(context.Context) (int64, error) {
+	if len(s.waiting) == 0 {
+		return -1, nil
+	}
+	return s.waiting[0], nil
+}
+func (s *fakeIndex) Rescan(_ context.Context, b *rpc.Block) error {
+	if b.Height != s.waiting[0] || b.Hash != s.hashes[b.Height] {
+		return fmt.Errorf("rescan %s, want height %d", b.Hash, s.waiting[0])
+	}
+	s.waiting = s.waiting[1:]
+	s.log = append(s.log, "rescan "+b.Hash)
+	return nil
 }
 
 func (s *fakeIndex) Tip(context.Context) (int64, string, error) {
@@ -161,5 +177,34 @@ func TestMovedUnderUs(t *testing.T) {
 	}
 	if len(idx.log) != 0 {
 		t.Fatalf("applied %v", idx.log)
+	}
+}
+
+// TestRescan: the blocks an older yindex stored are read again after the tip is reached, lowest
+// first and a bounded number per step; a block the node has replaced waits for the rewind.
+func TestRescan(t *testing.T) {
+	node, idx := newChain(rescanStep+5), &fakeIndex{}
+	g := &Ingester{RPC: node, Store: idx}
+	if err := g.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for h := int64(0); h <= rescanStep+5; h++ {
+		idx.waiting = append(idx.waiting, h)
+	}
+	idx.log = nil
+	node.extend(rescanStep+6, "a", 1)
+	if err := g.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.log) != rescanStep+1 || idx.log[0] != fmt.Sprintf("apply a%d", rescanStep+6) || idx.log[1] != "rescan genesis" || len(idx.waiting) != 6 {
+		t.Fatalf("first step: %d entries, %v..., %d waiting", len(idx.log), idx.log[:2], len(idx.waiting))
+	}
+	idx.log = nil
+	idx.hashes[idx.waiting[2]] = "gone" // replaced on the node, below our tip
+	if err := g.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.log) != 2 || len(idx.waiting) != 4 {
+		t.Fatalf("second step: %v, %d waiting", idx.log, len(idx.waiting))
 	}
 }

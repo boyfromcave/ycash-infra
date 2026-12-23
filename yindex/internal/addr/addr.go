@@ -17,6 +17,13 @@
 // version ‖ scheme byte, sq…/tq…/rq… and yb…/yt…/yr… under 4DD9/4F61/4C51, 56AB/571E/5710) is
 // refused: a clean cut, as the node refuses it.
 //
+// beta7 adds two plain-YEC forms, 53 characters too: Bonsai, scheme 3 (sqb…/tqb…/rqb…, quantum spec
+// §4.1a, `20 <keyHash:32> 53 c2`), and Falcon multisig, whose 32 bytes are a policy hash
+// (sqk…/tqk…/rqk…, yellowback-pq-multisig-spec.md §3.7, `20 <policyHash:32> 52 c3`). Neither can hold
+// YED, so ybb…/ybk… and their test forms are no address. The index finds these outputs by their script
+// (ScriptKey) and stores them under a key without a network (Key), because a node before beta7 prints
+// no address for them; whether the network has the form is the node's answer, which serve asks for.
+//
 // Version bytes are the node's: ycash-dd/ycash6 src/key_io.cpp PlainPQAddressVersions,
 // src/yellowback/params.cpp addressVersion / pqAddressVersions, chainparams.cpp PUBKEY_ADDRESS.
 // The mainnet ECC YED prefix is yb… (P2PKH 0x1FDD, D-Q-21); the old ye… (0x1FE4) is gone on the
@@ -29,6 +36,7 @@ package addr
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"regexp"
 
@@ -44,12 +52,18 @@ var yedVersionMap = map[[2]byte][2]byte{
 
 // pqVersion is what one post-quantum address version names (D-9): the network ("main", "test",
 // "regtest"), whether it is the YED holder form rather than plain YEC, and the signature scheme
-// (OP_CHECKPQSIG, crypto/pq/scheme.h: 1 SLH-DSA-SHA2-128s, 2 FN-DSA-512).
+// (OP_CHECKPQSIG, crypto/pq/scheme.h: 1 SLH-DSA-SHA2-128s, 2 FN-DSA-512, 3 Bonsai; multisig for a
+// Falcon multisig policy).
 type pqVersion struct {
 	network string
 	yed     bool
 	scheme  byte
 }
+
+const (
+	bonsai   = 3
+	multisig = 0 // not a scheme byte: the address names a policy, not a key of a scheme
+)
 
 // pqVersions: every post-quantum address version, the one table decode and encode read. Any
 // other version, the pre-D-9 2-byte forms among them, is not a post-quantum address.
@@ -66,6 +80,14 @@ var pqVersions = map[[3]byte]pqVersion{
 	{0x57, 0x23, 0x30}: {"test", true, 1},     // yts…
 	{0x57, 0x14, 0x44}: {"regtest", true, 2},  // yrf…
 	{0x57, 0x15, 0xAA}: {"regtest", true, 1},  // yrs…
+
+	// beta7, plain YEC only
+	{0x4D, 0xDC, 0x8C}: {"main", false, bonsai},      // sqb…
+	{0x4F, 0x64, 0xA1}: {"test", false, bonsai},      // tqb…
+	{0x4C, 0x54, 0x77}: {"regtest", false, bonsai},   // rqb…
+	{0x4D, 0xDD, 0x99}: {"main", false, multisig},    // sqk…
+	{0x4F, 0x65, 0xAE}: {"test", false, multisig},    // tqk…
+	{0x4C, 0x55, 0x84}: {"regtest", false, multisig}, // rqk…
 }
 
 // pqVersionOf is pqVersions read the other way.
@@ -133,8 +155,40 @@ func encodePQ(k pqVersion, keyHash []byte) (string, error) {
 	return encode(append(append([]byte{}, v[:]...), keyHash...)), nil
 }
 
-// Transparent returns the index key of a transparent, YED, plain PQ or YED PQ address, or
-// ErrInvalid. The length and first character are checked before any base58 decode (decoding is
+// Key returns the index key of a well-formed Bonsai or multisig address, and its version: the
+// network and form it names, on which alone it depends whether a node knows the address. ok is false
+// for every other string.
+func Key(a string) (key string, version [3]byte, ok bool) {
+	k, hash, ok := decodePQ(a)
+	if !ok || k.yed || (k.scheme != bonsai && k.scheme != multisig) {
+		return "", version, false
+	}
+	return formKey(k.scheme, hash), pqVersionOf[k], true
+}
+
+// ScriptKey returns the index key of a Bonsai or multisig output script, and false for any other.
+func ScriptKey(script []byte) (string, bool) {
+	if len(script) != 35 || script[0] != 0x20 {
+		return "", false
+	}
+	switch [2]byte{script[33], script[34]} {
+	case [2]byte{0x53, 0xc2}: // OP_3 OP_CHECKPQSIG
+		return formKey(bonsai, script[1:33]), true
+	case [2]byte{0x52, 0xc3}: // OP_2 OP_CHECKPQMULTISIG
+		return formKey(multisig, script[1:33]), true
+	}
+	return "", false
+}
+
+func formKey(scheme byte, hash []byte) string {
+	if scheme == bonsai {
+		return "bonsai:" + hex.EncodeToString(hash)
+	}
+	return "multisig:" + hex.EncodeToString(hash)
+}
+
+// Transparent returns the transparent form of a transparent, YED, plain PQ or YED PQ address, or
+// ErrInvalid. It is the index key too, except for a Bonsai or multisig address (Key). The length and first character are checked before any base58 decode (decoding is
 // quadratic in the input length; lightwalletd-dd audit E-1).
 func Transparent(a string) (string, error) {
 	switch len(a) {

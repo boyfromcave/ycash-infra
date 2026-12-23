@@ -6,7 +6,10 @@ package serve
 import (
 	"context"
 	"errors"
+	"log"
 	"math"
+	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,18 +23,85 @@ type Server struct {
 	walletrpc.UnimplementedCompactTxStreamerServer
 	Store *store.Store
 	Tip   func(context.Context) (int64, error)
+	// KnowsAddress asks the node whether it knows a Bonsai or multisig address: whether the network has
+	// the form, and the node is new enough to index it. Without an answer such an address is refused.
+	KnowsAddress func(context.Context, string) (bool, error)
+
+	mu       sync.Mutex
+	verdicts map[[3]byte]verdict
 }
 
-func normalise(in []string) ([]string, error) {
-	out := make([]string, 0, len(in))
+// verdict is the node's last answer for one address version. It holds for every address of the
+// version (the checksum is checked here), so a request with many addresses costs at most one node
+// call per version, six in all, and no more in any verdictTTL.
+type verdict struct {
+	known bool
+	at    time.Time
+}
+
+const verdictTTL = time.Minute
+
+func (s *Server) known(ctx context.Context, version [3]byte, a string) (bool, error) {
+	s.mu.Lock()
+	v, ok := s.verdicts[version]
+	s.mu.Unlock()
+	if ok && time.Since(v.at) < verdictTTL {
+		return v.known, nil
+	}
+	if s.KnowsAddress == nil {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	known, err := s.KnowsAddress(ctx, a)
+	if err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.verdicts == nil {
+		s.verdicts = map[[3]byte]verdict{}
+	}
+	s.verdicts[version] = verdict{known, time.Now()}
+	return known, nil
+}
+
+// normalise returns the index keys of the addresses a request names, and for each key that is not
+// itself an address the address the client used. A Bonsai or multisig address fails the request when
+// the node does not know it or the index has not read every block for it yet: "no coins" is only ever
+// said of an address that was looked up.
+func (s *Server) normalise(ctx context.Context, in []string) (keys []string, shown map[string]string, err error) {
+	keys = make([]string, 0, len(in))
+	shown = map[string]string{}
 	for _, a := range in {
 		t, err := addr.Transparent(a)
 		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "Invalid address: %s", a)
+			return nil, nil, status.Errorf(codes.InvalidArgument, "Invalid address: %s", a)
 		}
-		out = append(out, t)
+		if key, version, ok := addr.Key(a); ok {
+			known, err := s.known(ctx, version, a)
+			if err != nil {
+				log.Printf("serve: validateaddress: %v", err)
+				return nil, nil, status.Errorf(codes.Unavailable, "cannot check %s: the node does not answer", a)
+			}
+			if !known {
+				return nil, nil, status.Errorf(codes.InvalidArgument, "Invalid address: %s: the node does not know this address form on its network", a)
+			}
+			t = key
+			shown[key] = a
+		}
+		keys = append(keys, t)
 	}
-	return out, nil
+	if len(shown) > 0 {
+		done, err := s.Store.PQFormsIndexed(ctx)
+		if err != nil {
+			return nil, nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		if !done {
+			return nil, nil, status.Error(codes.Unavailable, "Bonsai and multisig addresses are not indexed yet: the index is still reading older blocks")
+		}
+	}
+	return keys, shown, nil
 }
 
 func (s *Server) GetAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg) (*walletrpc.GetAddressUtxosReplyList, error) {
@@ -44,11 +114,14 @@ func (s *Server) GetAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressU
 }
 
 func (s *Server) GetAddressUtxosStream(arg *walletrpc.GetAddressUtxosArg, srv walletrpc.CompactTxStreamer_GetAddressUtxosStreamServer) error {
-	addrs, err := normalise(arg.Addresses)
+	addrs, shown, err := s.normalise(srv.Context(), arg.Addresses)
 	if err != nil {
 		return err
 	}
 	return s.Store.Utxos(srv.Context(), addrs, height(arg.StartHeight), int(arg.MaxEntries), func(u store.Utxo) error {
+		if a, ok := shown[u.Address]; ok {
+			u.Address = a
+		}
 		return srv.Send(&walletrpc.GetAddressUtxosReply{
 			Coinbase: u.Coinbase, Address: u.Address, Txid: u.Txid, Index: u.Vout, Script: u.Script, ValueZat: u.ValueZat, Height: uint64(u.Height), // #nosec G115 -- stored heights are block heights the ingester wrote from getblock, never negative
 		})
@@ -56,7 +129,7 @@ func (s *Server) GetAddressUtxosStream(arg *walletrpc.GetAddressUtxosArg, srv wa
 }
 
 func (s *Server) GetTaddressBalance(ctx context.Context, list *walletrpc.AddressList) (*walletrpc.Balance, error) {
-	addrs, err := normalise(list.Addresses)
+	addrs, _, err := s.normalise(ctx, list.Addresses)
 	if err != nil {
 		return nil, err
 	}
@@ -84,9 +157,9 @@ func (s *Server) GetTaddressBalanceStream(srv walletrpc.CompactTxStreamer_GetTad
 }
 
 func (s *Server) GetTaddressTxids(f *walletrpc.TransparentAddressBlockFilter, srv walletrpc.CompactTxStreamer_GetTaddressTxidsServer) error {
-	a, err := addr.Transparent(f.Address)
+	keys, _, err := s.normalise(srv.Context(), []string{f.Address})
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "Invalid address: %s", f.Address)
+		return err
 	}
 	start, end := int64(0), int64(0)
 	if f.Range != nil && f.Range.Start != nil {
@@ -102,7 +175,7 @@ func (s *Server) GetTaddressTxids(f *walletrpc.TransparentAddressBlockFilter, sr
 		}
 		end = tip
 	}
-	return s.Store.AddressTxs(srv.Context(), a, start, end, func(r store.RawTx) error {
+	return s.Store.AddressTxs(srv.Context(), keys[0], start, end, func(r store.RawTx) error {
 		return srv.Send(&walletrpc.RawTransaction{Data: r.Raw, Height: uint64(r.Height)}) // #nosec G115 -- stored heights are block heights the ingester wrote from getblock, never negative
 	})
 }

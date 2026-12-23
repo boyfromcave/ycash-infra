@@ -100,7 +100,7 @@ func TestPQSharedVectors(t *testing.T) {
 	if checked != 132 {
 		t.Fatalf("checked %d vectors, want 132", checked)
 	}
-	if len(pqVersions) != 12 || len(pqVersionOf) != 12 {
-		t.Fatalf("pqVersions %d, pqVersionOf %d: want 12 distinct versions", len(pqVersions), len(pqVersionOf))
+	if len(pqVersions) != 18 || len(pqVersionOf) != 18 {
+		t.Fatalf("pqVersions %d, pqVersionOf %d: want 18 distinct versions", len(pqVersions), len(pqVersionOf))
 	}
 }

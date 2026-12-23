@@ -82,7 +82,7 @@ func main() {
 			log.Fatal(err)
 		}
 		gs := grpc.NewServer()
-		walletrpc.RegisterCompactTxStreamerServer(gs, &serve.Server{Store: st, Tip: func(c context.Context) (int64, error) {
+		walletrpc.RegisterCompactTxStreamerServer(gs, &serve.Server{Store: st, KnowsAddress: node.KnowsAddress, Tip: func(c context.Context) (int64, error) {
 			h, _, err := st.Tip(c)
 			return h, err
 		}})

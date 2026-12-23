@@ -44,12 +44,14 @@ ycashd:
   # scheme-visible post-quantum addresses, D-9; 10 = the beta3 additions to stock calls, no yed_* shape
   # change; 11 = beta4: tag v2 with a post-quantum payout key, yed_gettag version/payoutScheme, payees
   # that may be post-quantum; 12..13 = the Yugen node; 14 = PQREADY, 6.25.0: the PQREADY upgrade before
-  # Vault and its post-quantum coinbase rule; 12..14 change no yed_* shape). A lightwalletd-dd from before
+  # Vault and its post-quantum coinbase rule; 12..14 change no yed_* shape;
+  # 15 = beta7: Bonsai and Falcon multisig addresses, no yed_* shape change). A lightwalletd-dd from before
   # beta3 accepts exactly 9: deploy it with rpcVersionMax 9; one from beta3 accepts 9..10: deploy it with
-  # rpcVersionMax 10; one from beta4 on upgrade/vault accepts 9..11: deploy it with rpcVersionMax 11.
+  # rpcVersionMax 10; one from beta4 on upgrade/vault accepts 9..11: deploy it with rpcVersionMax 11;
+  # one from upgrade/pqready before beta7 accepts 9..14: deploy it with rpcVersionMax 14.
   # `make line` prints the trees' numbers. rpcVersion 0 = no check.
   rpcVersion: 9
-  rpcVersionMax: 14
+  rpcVersionMax: 15
   extraArgs: ""               # appended verbatim. Regtest: the Vault -nuparams with Overwinter..Canopy at or below it, never Vault alone (ycashd refuses to start without Sapling active at or below Vault, quantum spec R-A3), e.g. values-kind.yaml's "-nuparams=5ba81b19:1 -nuparams=76b809bb:1 -nuparams=374d694f:1 -nuparams=8e471bd6:1 -nuparams=66314da3:1 -nuparams=19bd2d2f:1 -nuparams=6d5b7a31:1"; the attestor set comes from the arming Job
   confExtra: ""               # extra ycash.conf lines
   testnetProfile: ""          # with network "testnet": fast, slow or legacy (the node image's entrypoint requires it as YCASHD_TESTNET_PROFILE and writes testnetprofile= into ycash.conf)

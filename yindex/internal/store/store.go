@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/boyfromcave/ycash-infra/yindex/internal/addr"
 	"github.com/boyfromcave/ycash-infra/yindex/internal/rpc"
 	"github.com/boyfromcave/ycash-infra/yindex/internal/txparse"
 )
@@ -72,15 +73,46 @@ func (s *Store) HashAt(ctx context.Context, h int64) (string, error) {
 	return hash, err
 }
 
-// Apply writes one block in one transaction: outputs created, inputs spent, address_txs, txs.
+// Apply writes one block in one transaction: outputs created, inputs spent, address_txs, txs. While a
+// lower block still waits for Rescan the new one is left waiting too: it may spend a coin that only
+// the rescan will add. So the blocks with pqforms are always the lowest ones.
 func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
+	return s.write(ctx, b, `INSERT INTO blocks(height,hash,time,pqforms)
+		VALUES($1,$2,$3,NOT EXISTS (SELECT 1 FROM blocks WHERE NOT pqforms))`, b.Height, b.Hash, b.Time)
+}
+
+// NextRescan returns the lowest block that was not read for Bonsai and multisig outputs, or -1.
+func (s *Store) NextRescan(ctx context.Context) (int64, error) {
+	var h int64
+	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT height FROM blocks WHERE NOT pqforms ORDER BY height LIMIT 1),-1)`).Scan(&h)
+	return h, err
+}
+
+// Rescan reads a block the index already has once more, for its Bonsai and multisig outputs and their
+// spends; what is stored already stays as it is. b must be the block NextRescan named.
+func (s *Store) Rescan(ctx context.Context, b *rpc.Block) error {
+	return s.write(ctx, b, `UPDATE blocks SET pqforms=true WHERE height=$1 AND hash=$2`, b.Height, b.Hash)
+}
+
+// PQFormsIndexed says whether every indexed block was read for Bonsai and multisig outputs.
+func (s *Store) PQFormsIndexed(ctx context.Context) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM blocks) AND NOT EXISTS (SELECT 1 FROM blocks WHERE NOT pqforms)`).Scan(&ok)
+	return ok, err
+}
+
+// write stores a block's transactions after running blockSQL, which must change exactly one row of
+// blocks. Every statement leaves an existing row as it is, so it can run on a stored block again.
+func (s *Store) write(ctx context.Context, b *rpc.Block, blockSQL string, blockArgs ...any) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `INSERT INTO blocks(height,hash,time) VALUES($1,$2,$3)`, b.Height, b.Hash, b.Time); err != nil {
+	if tag, err := tx.Exec(ctx, blockSQL, blockArgs...); err != nil {
 		return err
+	} else if tag.RowsAffected() != 1 {
+		return fmt.Errorf("block %d %s is not the stored one", b.Height, b.Hash)
 	}
 	for _, t := range b.Tx {
 		txid, err := txidBytes(t.Txid)
@@ -99,17 +131,20 @@ func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
 		}
 		touched := map[string]struct{}{}
 		for _, o := range t.Vout {
-			if len(o.ScriptPubKey.Addresses) != 1 {
-				continue // not a single-address standard output (OP_RETURN, bare multisig, the carrier payload)
-			}
-			a := o.ScriptPubKey.Addresses[0]
 			script, _ := hex.DecodeString(o.ScriptPubKey.Hex)
+			a, ok := addr.ScriptKey(script) // Bonsai and multisig, whatever the node prints for them
+			if !ok {
+				if len(o.ScriptPubKey.Addresses) != 1 {
+					continue // not a single-address standard output (OP_RETURN, bare multisig, the carrier payload)
+				}
+				a = o.ScriptPubKey.Addresses[0]
+			}
 			val := o.ValueZat
 			if val == 0 {
 				val = o.ValueSat
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO outputs(address,txid,vout,script,value_zat,height,coinbase) VALUES($1,$2,$3,$4,$5,$6,$7)
-				ON CONFLICT (txid,vout) DO NOTHING`, a, txid, o.N, script, val, b.Height, coinbase); err != nil {
+				ON CONFLICT (txid,vout) DO UPDATE SET address=EXCLUDED.address WHERE outputs.address <> EXCLUDED.address`, a, txid, o.N, script, val, b.Height, coinbase); err != nil {
 				return err
 			}
 			touched[a] = struct{}{}
@@ -123,8 +158,11 @@ func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
 				return err
 			}
 			var a string
-			err = tx.QueryRow(ctx, `UPDATE outputs SET spent_txid=$1, spent_height=$2 WHERE txid=$3 AND vout=$4 RETURNING address`,
+			err = tx.QueryRow(ctx, `UPDATE outputs SET spent_txid=$1, spent_height=$2 WHERE txid=$3 AND vout=$4 AND spent_height IS DISTINCT FROM $2 RETURNING address`,
 				txid, b.Height, prev, in.Vout).Scan(&a)
+			if errors.Is(err, pgx.ErrNoRows) { // not indexed, or marked spent here already (Rescan)
+				err = tx.QueryRow(ctx, `SELECT address FROM outputs WHERE txid=$1 AND vout=$2`, prev, in.Vout).Scan(&a)
+			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				continue // spends a shielded-only or pre-index output
 			}
