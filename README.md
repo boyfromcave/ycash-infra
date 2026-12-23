@@ -182,8 +182,8 @@ does not answer); then, and in a pod that never saw a height, it refuses everyth
 an end past the node's height, however large, means "up to the newest block" and follows the same rule. YEW (web and
 mobile) stops the sync at this error, keeps the balance it had and shows the text; `yewd` reads its node and does not use `yindex`.
 Blocks mined in that time are missing from a history without an error. YEW reads the last 10 blocks again on
-every sync, so it misses history only if 11 or more blocks arrive while the node is silent; balances recover by
-themselves.
+every sync, so it misses history only if the index is 11 or more blocks behind the chain; it may be 8 behind already
+when the node falls silent. Balances recover by themselves.
 
 `/ready` means: Postgres answers and this pod has seen the node's height. "Behind" and "the node went
 away" are not part of it. All pods read the one index and ask the one node Service, so all would leave the Service
