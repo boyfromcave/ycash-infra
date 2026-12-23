@@ -60,7 +60,7 @@ that block (not monitored).
 
 | Route | Answer |
 |---|---|
-| `current` | The tip: `height`, `hash`, `time`, `updated` (when the node last answered), `ageSeconds`, `monitored`; `pools` (the disjoint pools: `sapling`, `sprout`, `transparent_ecc`, `pq_falcon`, `pq_slh_dsa`, `pq_channel`, `vault`, `vault_intent`, `orchard`, `yugen`, `other`), each `{id, label, zat, yec, sharePercent, monitored}`; `aggregates` (`transparent`, `transparent_pq`, `vault_yed`, `supply`); `checks`; `upgrades` (the Ycash, Vault and Yugen activation heights); `yugenCapZat` (Yugen's pool cap, the chart's cap line, or null); `links.block`; `history` (the sampler's tiers and what is still to fetch) |
+| `current` | The tip: `height`, `hash`, `time`, `updated` (when the node last answered), `ageSeconds`, `monitored`; `pools` (the disjoint pools: `sapling`, `sprout`, `transparent_ecc`, `pq_falcon`, `pq_slh_dsa`, `pq_bonsai`, `pq_other`, `pq_multisig`, `pq_channel`, `vault`, `vault_intent`, `transparent_other`, `orchard`, `yugen`, `other`), each `{id, label, zat, yec, sharePercent, monitored}`; `aggregates` (`transparent`, `transparent_pq`, `vault_yed`, `supply`); `unknown` (what the node reports and this page has no field for: `{id, partOf, zat, yec, sharePercent}`, `partOf` being `pq_other`, `transparent_other` or `other`); `checks`; `upgrades` (the Ycash, Vault and Yugen activation heights); `yugenCapZat` (Yugen's pool cap, the chart's cap line, or null); `links.block`; `history` (the sampler's tiers and what is still to fetch) |
 | `series?from=&to=&max=` | Totals over height: `heights`, `times`, `monitored`, and `pools.<id>` (one array per pool and aggregate), at most `max` points (default 300, at most `MAX_POINTS` 600) on a grid of `step` blocks (1, 2, 5, 10, 20, 50, ...), always including `from` and `to`. `to` defaults to the tip. Instead of `from`: `last=<blocks>`, or `seconds=<s>` (from the first sampled block not older than that before the tip's time). `complete` is false when some grid points could not be given |
 | `deltas?count=` | What each of the last `count` blocks (default 100, at most 500) added to or took from each pool: `heights`, `times`, `deltas.<id>` |
 | `status` | The sampler: stored samples, blocks still to fetch, RPC calls made, how long the first history took, `deltaMismatches`, `reorgDrops`, the last error |
@@ -69,13 +69,20 @@ that block (not monitored).
 
 **The sums that must hold** (`current.checks`, each `{holds, sumZat, expectedZat, parts, total}`):
 
-- `transparent`: `transparent_ecc + transparent_pq + pq_channel + vault + vault_intent = transparent`
-- `postQuantum`: `pq_slh_dsa + pq_falcon = transparent_pq`
+- `transparent`: `transparent_ecc + transparent_pq + pq_multisig + pq_channel + vault + vault_intent + transparent_other = transparent`
+- `postQuantum`: `pq_slh_dsa + pq_falcon + pq_bonsai + pq_other = transparent_pq`
 - `supply`: `transparent + sprout + sapling + orchard + other = supply` (the node's `chainSupply`)
 
 `holds` is `null` when the node did not report a part. The sampler also compares every block's own
 `valueDelta` with the difference of the two totals it stored; `status.deltaMismatches` counts
 disagreements (0 on a healthy node).
+
+**Beta7 kinds, and kinds this page does not know.** `pq_multisig` is the node's pool of that id (ycashd
+6.25.0-beta7). `pq_bonsai` is this page's name for the scheme-3 row of the node's `pq_by_scheme`; the node has
+no pool of that name. A pool id or scheme the page does not know is never dropped: its amount is counted in
+`transparent_other`, `pq_other` or `other`, and the totals table shows it under the node's own name. A node
+before beta7 reports none of them: they are 0, their rows are hidden, and the sums hold. A sample stored by an
+older image is fetched again only where its figures leave something out.
 
 The field definitions are the node's (workspace `docs/plans/beta3/value-pools.md`): `vault` counts
 vault outputs and `vault_intent` YEC already released and waiting out its delay; `vault_yed` is the

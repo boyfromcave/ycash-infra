@@ -29,8 +29,9 @@ class Chain:
     from k up by another branch. `line` picks the answer's shape: ycash6, kogany or legacy (a node
     without transparentPools)."""
 
-    def __init__(self, tip, line="ycash6", vault=None, ycash=None, yugen=None):
+    def __init__(self, tip, line="ycash6", vault=None, ycash=None, yugen=None, beta7=None, later=None):
         self.tip, self.line, self.vault, self.ycash, self.yugen = tip, line, vault, ycash, yugen
+        self.beta7, self.later = beta7, later       # the heights from which multisig and Bonsai, and kinds the page does not know, hold YEC
         self.branch = {}            # height -> branch number (0 when absent)
         self.log = []
         self.unmonitored_below = 0
@@ -49,7 +50,10 @@ class Chain:
         t = {"sprout": 4_000 * pools.ZAT, "sapling": 500 * pools.ZAT + 3 * h, "orchard": 0,
              "pq_slh_dsa": 7 * h, "pq_falcon": 11 * h + b, "pq_channel": 0, "vault": 40_000_000 if h > 5 else 0,
              "vault_intent": 5 if h % 7 == 0 else 0, "transparent_ecc": 1_000 * pools.ZAT + 625_000_000 * h}
-        t["transparent_pq"] = t["pq_slh_dsa"] + t["pq_falcon"]
+        new = 0 if self.beta7 is None else max(0, h - self.beta7 + 1)
+        later = 0 if self.later is None else max(0, h - self.later + 1)
+        t.update(pq_bonsai=17 * new, pq_multisig=19 * new, pq_other=23 * later, transparent_other=29 * later)
+        t["transparent_pq"] = sum(t[k] for k in pools.PQ_PARTS)
         t["transparent"] = sum(t[k] for k in pools.TRANSPARENT_PARTS)
         t["yugen"] = 13 * pools.ZAT * (h - self.yugen + 1) if self.yugen is not None and h >= self.yugen else 0
         t["supply"] = t["transparent"] + t["sprout"] + t["sapling"] + t["yugen"]
@@ -77,10 +81,16 @@ class Chain:
             return out
         out["transparentPools"] = {
             "monitored": True, "transparent": self.entry("transparent", h, delta),
-            "pools": [self.entry(k, h, delta, id=k) for k in pools.TRANSPARENT_PARTS],
+            "pools": [self.entry(k, h, delta, id=k) for k in ("transparent_ecc", "transparent_pq", "pq_channel", "vault", "vault_intent")],
             "pq_by_scheme": [self.entry("pq_slh_dsa", h, delta, pqscheme=1, pqschemename="SLH-DSA-SHA2-128s"),
                              self.entry("pq_falcon", h, delta, pqscheme=2, pqschemename="FN-DSA-512")],
             "vault_by_module": [dict(self.entry("vault", h, delta), module="YED", tag="59454400")]}
+        if self.beta7 is not None:      # a beta7 node reports the pool and the row from the start, at zero
+            out["transparentPools"]["pools"].insert(2, self.entry("pq_multisig", h, delta, id="pq_multisig"))
+            out["transparentPools"]["pq_by_scheme"].append(self.entry("pq_bonsai", h, delta, pqscheme=3, pqschemename="Bonsai"))
+        if self.later is not None:      # a node newer than this page
+            out["transparentPools"]["pools"].insert(0, self.entry("transparent_other", h, delta, id="pq_next"))
+            out["transparentPools"]["pq_by_scheme"].insert(0, self.entry("pq_other", h, delta, pqscheme=4, pqschemename="ML-DSA-44"))
         return out
 
     def __call__(self, method, *params, paced=False, timeout=30):
@@ -210,6 +220,38 @@ class Parsing(unittest.TestCase):
         b = ch("getblock", "21", 1)
         b["valuePools"].insert(0, b["valuePools"].pop())       # Yugen first: read by id, not by position
         self.assertEqual(pools.parse_block(b)[0], row)
+
+
+    def test_beta7_kinds(self):
+        ch = Chain(50, beta7=20)
+        for h, new in ((19, 0), (30, 11)):
+            row, d = pools.parse_block(ch("getblock", str(h), 1))
+            self.assertEqual((row.pq_bonsai, row.pq_multisig, row.pq_other, row.transparent_other), (17 * new, 19 * new, 0, 0))
+            self.assertEqual(row.transparent_pq, row.pq_slh_dsa + row.pq_falcon + row.pq_bonsai)
+            self.assertEqual([v["holds"] for v in pools.checks(row).values()], [True, True, True])
+        self.assertEqual((d["pq_bonsai"], d["pq_multisig"]), (17, 19))
+        self.assertEqual(pools.unknown_entries(ch("getblock", "30", 1)), [])
+
+    def test_a_node_before_beta7_has_zeros_and_its_sums_hold(self):
+        for line in ("ycash6", "kogany"):
+            b = Chain(50, line)("getblock", "9", 1)
+            row, _ = pools.parse_block(b)
+            self.assertEqual([getattr(row, k) for k in pools.BETA7], [0] * 4)
+            self.assertEqual([v["holds"] for v in pools.checks(row).values()], [True, True, True])
+            self.assertEqual(pools.unknown_entries(b), [])
+
+    def test_unknown_kinds_keep_their_amount_and_name(self):
+        b = Chain(50, later=1)("getblock", "9", 1)
+        b["transparentPools"]["pq_by_scheme"].append({"chainValueZat": 2})                  # no scheme, no name
+        b["valuePools"].append({"id": "nextshield", "monitored": True, "chainValueZat": 7})
+        b["valuePools"].append({"monitored": True, "chainValueZat": 1})                     # no id
+        row, _ = pools.parse_block(b)
+        self.assertEqual((row.transparent_other, row.pq_other, row.other), (29 * 9, 23 * 9 + 2, 8))
+        self.assertEqual(pools.unknown_entries(b), [
+            {"id": "nextshield", "partOf": "other", "zat": 7}, {"id": "unknown", "partOf": "other", "zat": 1},
+            {"id": "pq_next", "partOf": "transparent_other", "zat": 29 * 9},
+            {"id": "ML-DSA-44", "partOf": "pq_other", "zat": 23 * 9}, {"id": "unknown", "partOf": "pq_other", "zat": 2}])
+        self.assertTrue(pools.checks(row)["transparent"]["holds"])
 
 
 class Storing(unittest.TestCase):
@@ -392,7 +434,7 @@ class Yugen(unittest.TestCase):
                 old = [json.loads(line) for line in f]
             with open(p, "w", encoding="utf-8") as f:
                 for a in old:
-                    f.write(json.dumps(a[:-1]) + "\n")
+                    f.write(json.dumps(a[:4 + pools.FIELDS.index("yugen")]) + "\n")
             cfg, store, sm, api = service(ch, p)
             self.assertTrue(all(store.get(h).yugen is None for h in store.between(0, 400)))
             sm.upgrades = {"vault": 100, "yugen": 250}              # what round() reads from getblockchaininfo first
@@ -409,6 +451,31 @@ class Yugen(unittest.TestCase):
             self.assertEqual((c["upgrades"]["yugen"], c["yugenCapZat"]), (250, 1_000_000 * pools.ZAT))
             self.assertIn("yugen", [e["id"] for e in c["pools"]])
             self.assertTrue(c["checks"]["supply"]["holds"])
+
+
+    def test_samples_stored_before_beta7_are_fetched_again_only_where_something_is_left_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "samples.jsonl")
+            ch = Chain(400, vault=100, beta7=350)
+            cfg, store, sm, api = service(ch, p)
+            for _ in range(5):
+                sm.round()
+            with open(p, encoding="utf-8") as f:
+                old = [json.loads(line) for line in f]
+            with open(p, "w", encoding="utf-8") as f:               # as the image before beta7 wrote them
+                for a in old:
+                    f.write(json.dumps(a[:-4]) + "\n")
+            cfg, store, sm, api = service(ch, p)
+            sm.upgrades, sm.fine_from = {"vault": 100}, sm.fine_start(400)
+            self.assertEqual(sorted(h for h in sm.missing(400) if store.get(h)), list(store.between(350, 400)))
+            self.assertEqual([getattr(api.row(349), k) for k in pools.BETA7], [0] * 4)
+            self.assertIsNone(api.row(350).pq_multisig)             # something is missing there: a dash, not a zero
+            for _ in range(5):
+                sm.round()
+            self.assertEqual(sm.missing(400), [])
+            code, s = api.series({"from": "340", "max": "300"})
+            self.assertEqual(s["pools"]["pq_multisig"], [ch.totals(h)["pq_multisig"] for h in s["heights"]])
+            self.assertEqual(sm.delta_mismatches, 0)
 
 
 class Answers(unittest.TestCase):
@@ -431,6 +498,20 @@ class Answers(unittest.TestCase):
         self.assertEqual(c["history"]["complete"], True)
         self.assertEqual(c["links"]["block"], "/block/")
         json.dumps(c)
+
+    def test_current_with_beta7_and_unknown_kinds(self):
+        ch = Chain(300, beta7=200, later=250)
+        api = service(ch)[3]
+        api.sampler.round()
+        c, t = api.current(), ch.totals(300)
+        by = {p["id"]: p["zat"] for p in c["pools"]}
+        for k in pools.BETA7:
+            self.assertEqual(by[k], t[k])
+        self.assertEqual(sum(by.values()), t["supply"])
+        self.assertEqual([(u["id"], u["partOf"], u["yec"]) for u in c["unknown"]],
+                         [("pq_next", "transparent_other", pools.yec(29 * 51)), ("ML-DSA-44", "pq_other", pools.yec(23 * 51))])
+        self.assertEqual({k: v["holds"] for k, v in c["checks"].items()}, {"transparent": True, "postQuantum": True, "supply": True})
+        self.assertEqual(self.api.current()["unknown"], [])
 
     def test_series_from_the_tiers(self):
         code, s = self.api.series({"from": "1140", "max": "300"})

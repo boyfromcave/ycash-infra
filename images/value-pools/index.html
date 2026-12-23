@@ -13,21 +13,21 @@
 :root {
   color-scheme: light;
   --surface: #fcfcfb; --raised: #f3f2ee; --text: #0b0b0b; --text-2: #52514e; --rule: #e2e1db; --focus: #2a78d6;
-  --ecc: #2a78d6; --sprout: #eb6834; --sapling: #1baf7a; --falcon: #6250d6; --slh: #e34948; --vault: #008300; --yugen: #b8860b;
+  --ecc: #2a78d6; --sprout: #eb6834; --sapling: #1baf7a; --falcon: #6250d6; --slh: #e34948; --vault: #008300; --yugen: #b8860b; --bonsai: #c2387f; --multisig: #00808a;
   --link: #1c5cab; --warn: #8a4b00;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --surface: #1a1a19; --raised: #242422; --text: #f0efec; --text-2: #c3c2b7; --rule: #383834; --focus: #6da7ec;
-    --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c; --yugen: #d9a31c;
+    --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c; --yugen: #d9a31c; --bonsai: #e069ab; --multisig: #2aa9b3;
     --link: #86b6ef; --warn: #f0b860;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
   --surface: #1a1a19; --raised: #242422; --text: #f0efec; --text-2: #c3c2b7; --rule: #383834; --focus: #6da7ec;
-  --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c; --yugen: #d9a31c;
+  --ecc: #3987e5; --sprout: #d95926; --sapling: #199e70; --falcon: #9085e9; --slh: #e66767; --vault: #0ca30c; --yugen: #d9a31c; --bonsai: #e069ab; --multisig: #2aa9b3;
   --link: #86b6ef; --warn: #f0b860;
 }
 * { box-sizing: border-box; }
@@ -60,6 +60,7 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px; }
 .k-ecc { background: var(--ecc); } .k-sprout { background: var(--sprout); } .k-sapling { background: var(--sapling); }
 .k-falcon { background: var(--falcon); } .k-slh { background: var(--slh); } .k-vault { background: var(--vault); } .k-yugen { background: var(--yugen); }
+.k-bonsai { background: var(--bonsai); } .k-multisig { background: var(--multisig); }
 .k-none { background: transparent; }
 .sums { margin: 6px 0 18px; font-size: 13px; color: var(--text-2); }
 .ranges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
@@ -79,8 +80,10 @@ svg text { font: 11px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; 
 .ring { stroke: var(--surface); stroke-width: 2; }
 .s-ecc { stroke: var(--ecc); } .s-sprout { stroke: var(--sprout); } .s-sapling { stroke: var(--sapling); }
 .s-falcon { stroke: var(--falcon); } .s-slh { stroke: var(--slh); } .s-vault { stroke: var(--vault); } .s-yugen { stroke: var(--yugen); }
+.s-bonsai { stroke: var(--bonsai); } .s-multisig { stroke: var(--multisig); }
 .f-ecc { fill: var(--ecc); } .f-sprout { fill: var(--sprout); } .f-sapling { fill: var(--sapling); }
 .f-falcon { fill: var(--falcon); } .f-slh { fill: var(--slh); } .f-vault { fill: var(--vault); } .f-yugen { fill: var(--yugen); }
+.f-bonsai { fill: var(--bonsai); } .f-multisig { fill: var(--multisig); }
 .capline { stroke: var(--yugen); stroke-width: 1; stroke-dasharray: 4 3; }
 .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .band { fill-opacity: .72; stroke: none; }
@@ -129,9 +132,9 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     <ul class="legend" id="l-big"></ul>
   </figure>
   <figure>
-    <figcaption><h2>Post-quantum: Falcon and SLH-DSA</h2>
-      <span>YEC at post-quantum addresses, by signature scheme. Its own scale: these pools are thousands of times smaller than the ones above.</span></figcaption>
-    <svg class="chart tall" id="c-pq" tabindex="0" role="group" aria-label="Line chart of YEC at post-quantum Falcon and SLH-DSA addresses by block height. The same figures are in the table below the charts."></svg>
+    <figcaption><h2>Post-quantum addresses</h2>
+      <span>YEC at post-quantum addresses, by signature scheme, and at shared (multisig) addresses where there are any. Its own scale: these pools are thousands of times smaller than the ones above.</span></figcaption>
+    <svg class="chart tall" id="c-pq" tabindex="0" role="group" aria-label="Line chart of YEC at post-quantum addresses by signature scheme and block height. The same figures are in the table below the charts."></svg>
     <ul class="legend" id="l-pq"></ul>
   </figure>
   <figure>
@@ -150,7 +153,7 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
   <details>
     <summary>The charts' figures as a table</summary>
     <div class="scroll"><table id="data"><caption class="vh">YEC in each pool at evenly spaced blocks of the chosen range</caption>
-      <thead><tr><th scope="col">Block</th><th scope="col">Time (UTC)</th><th scope="col" class="num">Transparent (ECC)</th><th scope="col" class="num">Sprout</th><th scope="col" class="num">Sapling</th><th scope="col" class="num">Falcon</th><th scope="col" class="num">SLH-DSA</th><th scope="col" class="num">Vault</th><th scope="col" class="num">Yugen</th></tr></thead>
+      <thead><tr id="datahead"><th scope="col">Block</th><th scope="col">Time (UTC)</th></tr></thead>
       <tbody id="datarows"></tbody></table></div>
   </details>
 
@@ -161,9 +164,11 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       the same block. This page reads them from one node and adds nothing of its own.</p>
     <p><strong>Sapling</strong> and <strong>Sprout</strong> are the two shielded pools. <strong>Transparent (ECC)</strong> is YEC at
       ordinary transparent addresses, which are spent with an elliptic-curve signature. <strong>Post-quantum</strong> is YEC at
-      addresses spent with a post-quantum signature, by scheme: Falcon (FN-DSA-512) or SLH-DSA (SLH-DSA-SHA2-128s).
+      addresses spent with a post-quantum signature, by scheme: Falcon (FN-DSA-512), SLH-DSA (SLH-DSA-SHA2-128s) or, on some test networks, Bonsai. <strong>Post-quantum
+      multisig</strong> is YEC at shared addresses that several key holders sign for.
       <strong>Vault</strong> is YEC locked in vaults. <strong>Yugen</strong> is the post-quantum shielded pool, capped at the
-      figure shown on its chart (1,000,000 YEC at its activation). The rows add up to the total supply.</p>
+      figure shown on its chart (1,000,000 YEC at its activation). A kind of pool this page does not know is shown under the
+      node's own name for it. The rows add up to the total supply.</p>
     <p><strong>Monitored</strong> is the node's word for "this figure is available". A node that is still building its index, or
       cannot build it, reports a pool as not monitored; the page then shows a dash, never a guess.</p>
     <p><strong>Not shown:</strong> nothing here is about any address, transaction or person. The figures are sums over the
@@ -186,7 +191,9 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
       { id: "sapling", name: "Sapling", c: "sapling" } ] },
     { svg: "c-pq", legend: "l-pq", series: [
       { id: "pq_falcon", name: "Falcon (FN-DSA-512)", c: "falcon" },
-      { id: "pq_slh_dsa", name: "SLH-DSA", c: "slh", dash: "6 4" } ] },
+      { id: "pq_slh_dsa", name: "SLH-DSA", c: "slh", dash: "6 4" },
+      { id: "pq_bonsai", name: "Bonsai", c: "bonsai", dash: "2 3", optional: true },
+      { id: "pq_multisig", name: "Multisig (shared addresses)", c: "multisig", dash: "10 4", optional: true } ] },
     { svg: "c-vault", legend: "l-vault", series: [
       { id: "vault", name: "Vault", c: "vault" } ] },
     { svg: "c-yugen", legend: "l-yugen", cap: true, series: [
@@ -198,13 +205,21 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     { id: "transparent_ecc", name: "Transparent (ECC)", c: "ecc" },
     { id: "pq_falcon", name: "Post-quantum Falcon", sub: "FN-DSA-512", c: "falcon" },
     { id: "pq_slh_dsa", name: "Post-quantum SLH-DSA", sub: "SLH-DSA-SHA2-128s", c: "slh" },
+    { id: "pq_bonsai", name: "Post-quantum Bonsai", sub: "test networks only", c: "bonsai", optional: true },
+    { id: "pq_other", name: "Other post-quantum schemes", optional: true, byName: true },
+    { id: "pq_multisig", name: "Post-quantum multisig", sub: "shared Falcon addresses", c: "multisig", optional: true },
     { id: "vault", name: "Vault", sub: "locked in vaults", c: "vault" },
     { id: "vault_intent", name: "Vault intents", sub: "released, waiting out their delay", optional: true },
     { id: "pq_channel", name: "Post-quantum channels", optional: true },
+    { id: "transparent_other", name: "Other transparent pools", optional: true, byName: true },
     { id: "yugen", name: "Yugen", sub: "shielded pool", c: "yugen", optional: true },
     { id: "orchard", name: "Orchard", optional: true },
-    { id: "other", name: "Other pools", optional: true }
+    { id: "other", name: "Other pools", optional: true, byName: true }
   ];
+  // the figures table: an optional column appears when a block of the range has something in it
+  var COLS = [["transparent_ecc", "Transparent (ECC)"], ["sprout", "Sprout"], ["sapling", "Sapling"], ["pq_falcon", "Falcon"], ["pq_slh_dsa", "SLH-DSA"],
+    ["pq_bonsai", "Bonsai", true], ["pq_other", "Other post-quantum", true], ["pq_multisig", "Multisig", true], ["pq_channel", "PQ channels", true],
+    ["vault", "Vault"], ["vault_intent", "Vault intents", true], ["transparent_other", "Other transparent", true], ["yugen", "Yugen"], ["other", "Other", true]];
   var state = { cur: null, fetchedAt: 0, series: null, cursor: -1, range: null, seriesTip: null, seriesAt: 0, failed: false };
 
   function $(id) { return document.getElementById(id); }
@@ -276,12 +291,15 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     ROWS.forEach(function (def) {
       var p = by[def.id]; if (!p) return;
       if (def.optional && !p.zat) return;
-      row(def, p);
+      // what this page has no row for: each by the node's name for it
+      var named = def.byName ? (c.unknown || []).filter(function (u) { return u.partOf === def.id; }) : [];
+      if (named.length) named.forEach(function (u) { row({ name: u.id, sub: "new to this page; " + def.name.toLowerCase() }, u); });
+      else row(def, p);
     });
     row({ name: "Total supply" }, by.supply, true);
     var ok = ["transparent", "postQuantum", "supply"].map(function (k) { return c.checks[k].holds; });
     $("sums").textContent = ok.every(function (x) { return x === true; })
-      ? "Checked at this block: the rows add up to the total supply, and the two post-quantum rows add up to the node's post-quantum total."
+      ? "Checked at this block: the rows add up to the total supply, and the rows of the post-quantum schemes add up to the node's post-quantum total."
       : ok.some(function (x) { return x === false; })
         ? "Warning: the node's figures do not add up at this block."
         : "The sums could not be checked at this block: the node does not report every figure.";
@@ -309,8 +327,11 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
     while (dec < 8 && Math.abs(step * Math.pow(10, dec) - Math.round(step * Math.pow(10, dec))) > 1e-9) dec++;
     return group(v.toFixed(dec));
   }
-  function draw(cfg) {
-    var svg = $(cfg.svg), d = state.series; clear(svg);
+  // whether any block of the range has something in this pool
+  function used(d, id) { return !!(d && d.pools[id]) && d.pools[id].some(function (z) { return z; }); }
+  function draw(chart) {
+    var svg = $(chart.svg), d = state.series; clear(svg);
+    var cfg = Object.assign({}, chart, { series: chart.series.filter(function (s) { return !s.optional || used(d, s.id); }) });
     var W = Math.max(280, svg.clientWidth || 320), H = svg.clientHeight || 220;
     svg.setAttribute("viewBox", "0 0 " + W + " " + H);
     var L = 46, R = 12, T = 18, B = 38, pw = W - L - R, ph = H - T - B;
@@ -401,13 +422,16 @@ footer { font-size: 12px; color: var(--text-2); border-top: 1px solid var(--rule
   function renderData() {
     var d = state.series, body = $("datarows"); clear(body);
     if (!d) return;
+    var head = $("datahead"), cols = COLS.filter(function (c) { return !c[2] || used(d, c[0]); });
+    while (head.children.length > 2) head.removeChild(head.lastChild);
+    cols.forEach(function (c) { var th = el("th", "num", c[1]); th.scope = "col"; head.appendChild(th); });
     var n = d.heights.length, want = Math.min(12, n), seen = {};
     for (var k = 0; k < want; k++) {
       var i = want === 1 ? n - 1 : Math.round(k * (n - 1) / (want - 1));
       if (seen[i]) continue; seen[i] = 1;
       var tr = el("tr"), td = el("td"); td.appendChild(blockLink(d.heights[i])); tr.appendChild(td);
       tr.appendChild(el("td", null, when(d.times[i])));
-      ["transparent_ecc", "sprout", "sapling", "pq_falcon", "pq_slh_dsa", "vault", "yugen"].forEach(function (id) { tr.appendChild(el("td", "num", d.pools[id] ? yec(d.pools[id][i]) : "–")); });
+      cols.forEach(function (c) { var id = c[0]; tr.appendChild(el("td", "num", d.pools[id] ? yec(d.pools[id][i]) : "–")); });
       body.appendChild(tr);
     }
   }
