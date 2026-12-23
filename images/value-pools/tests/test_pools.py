@@ -567,6 +567,12 @@ class Answers(unittest.TestCase):
         self.assertEqual(self.api.deltas({"count": "100000"})[1]["count"], 99)       # the recent window
         self.assertEqual(self.api.deltas({"count": "x"})[0], 400)
 
+    def test_deltas_of_samples_stored_before_beta7_are_zeros(self):
+        for h in range(1230, 1233):             # as read back from a file written before the beta7 fields
+            self.store.put(self.store.get(h)._replace(**dict.fromkeys(pools.BETA7)))
+        d = self.api.deltas({"count": "5"})[1]["deltas"]
+        self.assertEqual([d[k] for k in pools.BETA7], [[0] * 5] * 4)
+
     def test_limits(self):
         b = pools.Budget(10)
         self.assertEqual([b.take(4, 0), b.take(4, 1), b.take(4, 2), b.take(4, 30)], [4, 4, 2, 0])
