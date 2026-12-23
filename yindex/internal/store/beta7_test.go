@@ -5,8 +5,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/boyfromcave/ycash-infra/yindex/internal/rpc"
 )
@@ -193,7 +196,7 @@ func TestBeta7Outputs(t *testing.T) {
 	if err := s.Apply(ctx, blocks[2]); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Rescan(ctx, &rpc.Block{Height: 1, Hash: "another"}); err == nil {
+	if err := s.Rescan(ctx, []*rpc.Block{{Height: 1, Hash: "another"}}); !errors.Is(err, ErrNotStored) {
 		t.Fatal("a block the index does not hold was accepted")
 	}
 	for want := int64(1); want <= 3; want++ { // block 3 waits too: it may spend a coin of block 1
@@ -204,7 +207,7 @@ func TestBeta7Outputs(t *testing.T) {
 		if err != nil || h != want {
 			t.Fatalf("NextRescan = %d, %v; want %d", h, err, want)
 		}
-		if err := s.Rescan(ctx, blocks[h-1]); err != nil {
+		if err := s.Rescan(ctx, blocks[h-1:h]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -232,5 +235,167 @@ func TestPQFormsMigration(t *testing.T) {
 			t.Fatalf("NextRescan = %d, %v; want 0", h, err)
 		}
 		s.Close()
+	}
+}
+
+// oldChain is six blocks an older yindex stored without their multisig outputs, and a third coin. Each
+// block h makes a multisig coin of 1000 and spends the one of h-1; tag names the branch from block 4 on.
+func oldChain(tag byte) []*rpc.Block {
+	var blocks []*rpc.Block
+	prev := ""
+	for h := int64(1); h <= 6; h++ {
+		id := byte(h)
+		if h >= 4 {
+			id += tag
+		}
+		tx := testTx(id, spendHex(id), prev, 2)
+		setOut(&tx, 0, "20"+multisigHash+"52c3", "")
+		b := testBlock(h, tx)
+		if h >= 4 {
+			b.Hash = string([]byte{tag}) + b.Hash
+		}
+		blocks, prev = append(blocks, b), tx.Txid
+	}
+	return blocks
+}
+
+// makeOld turns the index into what an older yindex would have left.
+func makeOld(t *testing.T, conn *pgx.Conn) {
+	t.Helper()
+	for _, q := range []string{
+		`DELETE FROM outputs WHERE address LIKE '%:%'`, `DELETE FROM address_txs WHERE address LIKE '%:%'`, `UPDATE blocks SET pqforms = false`,
+	} {
+		if _, err := conn.Exec(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func dump(t *testing.T, conn *pgx.Conn) string {
+	t.Helper()
+	var s string
+	if err := conn.QueryRow(context.Background(), `SELECT
+		(SELECT string_agg(o::text, E'\n' ORDER BY txid, vout) FROM outputs o) || E'\n' ||
+		(SELECT string_agg(a::text, E'\n' ORDER BY address, txid) FROM address_txs a) || E'\n' ||
+		(SELECT string_agg(b::text, E'\n' ORDER BY height) FROM blocks b)`).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestRescanCrash: the connection is lost in the middle of a batch, after rows of it were written.
+// Nothing of the batch is kept, its blocks still wait, and the next try ends equal to a fresh index.
+func TestRescanCrash(t *testing.T) {
+	conn := freshDB(t)
+	ctx := context.Background()
+	s, err := Open(ctx, conn.Config().ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	blocks := oldChain('a')
+	for _, b := range blocks {
+		if err := s.Apply(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := dump(t, conn)
+	makeOld(t, conn)
+	if err := s.Rescan(ctx, blocks[:2]); err != nil {
+		t.Fatal(err)
+	}
+	before := dump(t, conn)
+	for _, q := range []string{
+		`CREATE FUNCTION crash() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$`,
+		`CREATE TRIGGER crash BEFORE INSERT ON outputs FOR EACH ROW WHEN (NEW.height = 5) EXECUTE FUNCTION crash()`,
+	} {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Rescan(ctx, blocks[2:]); err == nil {
+		t.Fatal("the batch was written over a lost connection")
+	}
+	if got := dump(t, conn); got != before {
+		t.Fatalf("a lost batch left something:\n%s\nwant\n%s", got, before)
+	}
+	if h, err := s.NextRescan(ctx); err != nil || h != 3 {
+		t.Fatalf("NextRescan = %d, %v; want 3", h, err)
+	}
+	if ok, err := s.PQFormsIndexed(ctx); err != nil || ok {
+		t.Fatalf("complete after a lost batch: %v %v", ok, err)
+	}
+	if _, err := conn.Exec(ctx, `DROP TRIGGER crash ON outputs`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rescan(ctx, blocks[2:]); err != nil {
+		t.Fatal(err)
+	}
+	if got := dump(t, conn); got != fresh {
+		t.Fatalf("after the second try:\n%s\nwant\n%s", got, fresh)
+	}
+}
+
+// TestRescanReorg: the chain changes at block 4 while the rescan is before, at and after the fork. A
+// batch of the lost branch is refused whole, and the index ends equal to a fresh one of the new chain.
+func TestRescanReorg(t *testing.T) {
+	conn := freshDB(t)
+	ctx := context.Background()
+	fresh := ""
+	for done := -1; done <= 6; done++ { // -1: the reference, a fresh index of the new chain
+		s, err := Open(ctx, freshDB(t).Config().ConnString())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		lost, chain := oldChain('a'), oldChain('b')
+		if done < 0 {
+			lost = chain
+		}
+		for _, b := range lost {
+			if err := s.Apply(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if done < 0 {
+			fresh = dump(t, conn)
+			continue
+		}
+		makeOld(t, conn)
+		if err := s.Rescan(ctx, lost[:done]); err != nil {
+			t.Fatal(err)
+		}
+		if done < 4 { // the node already serves the new branch, the index still holds the old one
+			before := dump(t, conn)
+			if err := s.Rescan(ctx, chain[done:]); !errors.Is(err, ErrNotStored) || dump(t, conn) != before {
+				t.Fatalf("%d done: a batch across the fork: %v", done, err)
+			}
+		}
+		if err := s.Rewind(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range chain[3:] {
+			if err := s.Apply(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for {
+			h, err := s.NextRescan(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h < 0 {
+				break
+			}
+			if ok, err := s.PQFormsIndexed(ctx); err != nil || ok {
+				t.Fatalf("%d done, block %d waits, but the index says complete (%v)", done, h, err)
+			}
+			if err := s.Rescan(ctx, chain[h-1:h]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := dump(t, conn); got != fresh {
+			t.Fatalf("%d blocks done at the reorg:\n%s\nwant\n%s", done, got, fresh)
+		}
 	}
 }

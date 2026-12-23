@@ -135,6 +135,14 @@ yindex:
   # which CompactTxStreamer methods the gateway routes here instead of lightwalletd; drop one
   # from the list to fall back to lightwalletd's node-proxied implementation for that method.
   routes: [GetAddressUtxos, GetAddressUtxosStream, GetTaddressTxids, GetTaddressBalance, GetTaddressBalanceStream]
+  # An address question is refused (gRPC Unavailable) while the index is more than this many blocks behind
+  # the node: a wallet then shows an error, not a wrong balance. Keep it under 10, the blocks YEW reads again
+  # at every sync; under 3 a short reorganisation can trigger it.
+  maxLagBlocks: 8
+  # After an update from an image before beta7 the ingester reads the older blocks again, for the Bonsai and
+  # multisig addresses. dutyPercent: the share of its time it spends on that (100 = no pause); fetches: blocks
+  # asked from the node at once. Progress: the metric yindex_reread_blocks_left.
+  reread: { dutyPercent: 75, fetches: 4 }
   resources:
     requests: { cpu: 250m, memory: 256Mi }
     limits:   { memory: 1Gi }

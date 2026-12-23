@@ -77,8 +77,10 @@ func (s *Store) HashAt(ctx context.Context, h int64) (string, error) {
 // lower block still waits for Rescan the new one is left waiting too: it may spend a coin that only
 // the rescan will add. So the blocks with pqforms are always the lowest ones.
 func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
-	return s.write(ctx, b, `INSERT INTO blocks(height,hash,time,pqforms)
-		VALUES($1,$2,$3,NOT EXISTS (SELECT 1 FROM blocks WHERE NOT pqforms))`, b.Height, b.Hash, b.Time)
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		return write(ctx, tx, b, nil, `INSERT INTO blocks(height,hash,time,pqforms)
+			VALUES($1,$2,$3,NOT EXISTS (SELECT 1 FROM blocks WHERE NOT pqforms))`, b.Height, b.Hash, b.Time)
+	})
 }
 
 // NextRescan returns the lowest block that was not read for Bonsai and multisig outputs, or -1.
@@ -88,10 +90,60 @@ func (s *Store) NextRescan(ctx context.Context) (int64, error) {
 	return h, err
 }
 
-// Rescan reads a block the index already has once more, for its Bonsai and multisig outputs and their
-// spends; what is stored already stays as it is. b must be the block NextRescan named.
-func (s *Store) Rescan(ctx context.Context, b *rpc.Block) error {
-	return s.write(ctx, b, `UPDATE blocks SET pqforms=true WHERE height=$1 AND hash=$2`, b.Height, b.Hash)
+// outpoint names an output: the txid's bytes as the index stores them, and the output's number.
+type outpoint struct {
+	txid string
+	vout int32
+}
+
+// ErrNotStored: the index holds another block, or none, at the height (a reorg).
+var ErrNotStored = errors.New("not the stored block")
+
+// Rescan reads blocks the index already has once more, for their Bonsai and multisig outputs and the
+// spends of those; what is stored already stays as it is. The blocks are consecutive and begin with the
+// one NextRescan named. All of them are written, with their flags, or none.
+func (s *Store) Rescan(ctx context.Context, blocks []*rpc.Block) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Of everything the blocks spend, only coins of the two forms matter: those the index has by now,
+		// and those the blocks themselves add (write does that).
+		only := map[outpoint]bool{}
+		var txids [][]byte
+		for _, b := range blocks {
+			for _, t := range b.Tx {
+				for _, in := range t.Vin {
+					if in.Coinbase == "" {
+						prev, err := txidBytes(in.Txid)
+						if err != nil {
+							return err
+						}
+						txids = append(txids, prev)
+					}
+				}
+			}
+		}
+		rows, err := tx.Query(ctx, `SELECT txid, vout FROM outputs WHERE txid = ANY($1) AND address LIKE '%:%'`, txids)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var txid []byte
+			var vout int32
+			if err := rows.Scan(&txid, &vout); err != nil {
+				rows.Close()
+				return err
+			}
+			only[outpoint{string(txid), vout}] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, b := range blocks {
+			if err := write(ctx, tx, b, only, `UPDATE blocks SET pqforms=true WHERE height=$1 AND hash=$2`, b.Height, b.Hash); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // PQFormsIndexed says whether every indexed block was read for Bonsai and multisig outputs.
@@ -102,17 +154,14 @@ func (s *Store) PQFormsIndexed(ctx context.Context) (bool, error) {
 }
 
 // write stores a block's transactions after running blockSQL, which must change exactly one row of
-// blocks. Every statement leaves an existing row as it is, so it can run on a stored block again.
-func (s *Store) write(ctx context.Context, b *rpc.Block, blockSQL string, blockArgs ...any) error {
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
+// blocks, all in the caller's transaction. Every statement leaves an existing row as it is, so it can
+// run on a stored block again. With only (Rescan) it leaves out every output that is not Bonsai or
+// multisig, adds the ones that are to only, and leaves out every input that spends none of only.
+func write(ctx context.Context, tx pgx.Tx, b *rpc.Block, only map[outpoint]bool, blockSQL string, blockArgs ...any) error {
 	if tag, err := tx.Exec(ctx, blockSQL, blockArgs...); err != nil {
 		return err
 	} else if tag.RowsAffected() != 1 {
-		return fmt.Errorf("block %d %s is not the stored one", b.Height, b.Hash)
+		return fmt.Errorf("block %d %s: %w", b.Height, b.Hash, ErrNotStored)
 	}
 	for _, t := range b.Tx {
 		txid, err := txidBytes(t.Txid)
@@ -133,7 +182,13 @@ func (s *Store) write(ctx context.Context, b *rpc.Block, blockSQL string, blockA
 		for _, o := range t.Vout {
 			script, _ := hex.DecodeString(o.ScriptPubKey.Hex)
 			a, ok := addr.ScriptKey(script) // Bonsai and multisig, whatever the node prints for them
+			if ok && only != nil {
+				only[outpoint{string(txid), o.N}] = true
+			}
 			if !ok {
+				if only != nil {
+					continue
+				}
 				if len(o.ScriptPubKey.Addresses) != 1 {
 					continue // not a single-address standard output (OP_RETURN, bare multisig, the carrier payload)
 				}
@@ -156,6 +211,9 @@ func (s *Store) write(ctx context.Context, b *rpc.Block, blockSQL string, blockA
 			prev, err := txidBytes(in.Txid)
 			if err != nil {
 				return err
+			}
+			if only != nil && !only[outpoint{string(prev), in.Vout}] {
+				continue
 			}
 			var a string
 			err = tx.QueryRow(ctx, `UPDATE outputs SET spent_txid=$1, spent_height=$2 WHERE txid=$3 AND vout=$4 AND spent_height IS DISTINCT FROM $2 RETURNING address`,
@@ -183,7 +241,7 @@ func (s *Store) write(ctx context.Context, b *rpc.Block, blockSQL string, blockA
 			}
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // Rewind drops everything above height h (a reorg): blocks, outputs created, txs, and the

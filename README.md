@@ -157,10 +157,26 @@ answers "no coins" for one it did not look up:
 - Before it answers, `yindex serve` asks its node with `validateaddress` whether the network has the form (Bonsai
   needs a height). One answer per address version is kept for a minute, so a long list costs at most six calls. If
   the node says no, the request fails with `InvalidArgument`; if it does not answer, with `Unavailable`.
-- **Migration:** blocks an older `yindex` stored are read again in the background, 200 per step, lowest first
-  (`blocks.pqforms`; the ingester logs its progress every 10,000 blocks). Until the last one is done the two forms
+- **Migration:** blocks an older `yindex` stored are read again in the background, lowest first
+  (`blocks.pqforms`). New blocks go first: the reading works for one second at a time, then rests in proportion to
+  the time that took, so an idle node serves more blocks and a busy one fewer (`yindex.reread.dutyPercent`, default
+  75, and `yindex.reread.fetches`, blocks asked at once, default 4). Progress: the metric
+  `yindex_reread_blocks_left` (0 = done) and a log line every 10,000 blocks. Until the last one is done the two forms
   fail with `Unavailable`; every other address is answered throughout. Nothing is run by hand, and after a rollback
   to an older image the blocks it wrote are read again the same way.
+
+**An index that is behind refuses.** While the index is more than `yindex.maxLagBlocks` (default 8) behind the node,
+every address question, of every address form, fails with `Unavailable` and a text that names both heights: a fresh
+database or a restored backup would otherwise answer 0, or show spent coins as unspent. Eight blocks are ten
+minutes; a new block (1 behind, for at most one 2-second poll), a reorganisation of up to 7 blocks and a slow poll
+stay below it. Keep it under 10: YEW reads the last 10 blocks of its history again at every sync, which finds what a
+slightly late index left out. When the node is away `yindex` goes on with the last height it saw; a pod that never
+saw one refuses everything. YEW (web and mobile) stops the sync at this error, keeps the balance it had and shows the
+text; `yewd` reads its node and does not use `yindex`.
+
+`/ready` means: Postgres answers and this pod has seen the node's height. "Behind" is not part of it. All pods read
+the one index, so all would leave the Service together (with one replica: the only one), and wallets would get the
+gateway's bare error in place of the text. Alert on `yindex_lag_blocks` instead.
 
 `lightwalletd-dd`'s own taddr methods
 accept the same forms when it serves `--yellowback` (`frontend/service.go` `taddrOf`,

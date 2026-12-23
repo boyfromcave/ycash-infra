@@ -26,50 +26,105 @@ type Server struct {
 	// KnowsAddress asks the node whether it knows a Bonsai or multisig address: whether the network has
 	// the form, and the node is new enough to index it. Without an answer such an address is refused.
 	KnowsAddress func(context.Context, string) (bool, error)
+	// NodeTip is the node's height as last seen, false if it was never seen. MaxLag is how many blocks
+	// the index may be behind it; further behind, or without a height, every address question is refused.
+	NodeTip func() (int64, bool)
+	MaxLag  int64
 
 	mu       sync.Mutex
-	verdicts map[[3]byte]verdict
+	verdicts map[[3]byte]*verdict
+}
+
+// DefaultMaxLag is 8 blocks, ten minutes at Ycash's 75 seconds a block. A new block puts the index 1
+// behind for one poll (2 seconds), a reorganisation as many as it replaces, plus one, for as long as
+// rewriting them takes; so 8 leaves room for either and for a node that was slow to answer. It must stay
+// under 10: YEW reads the last 10 blocks of its history again at every sync, so a transaction in a block
+// the index did not have yet is still found next time.
+const DefaultMaxLag = 8
+
+// fresh refuses when the index is too far behind the node to say what an address holds.
+func (s *Server) fresh(ctx context.Context) error {
+	var node int64
+	ok := false
+	if s.NodeTip != nil {
+		node, ok = s.NodeTip()
+	}
+	if !ok {
+		return status.Error(codes.Unavailable, "the address index cannot answer: it has not reached its node yet")
+	}
+	tip, err := s.Tip(ctx)
+	if err != nil {
+		log.Printf("serve: index tip: %v", err)
+		return status.Error(codes.Unavailable, "the address index cannot answer: its database does not answer")
+	}
+	if tip < 0 || node-tip > s.MaxLag {
+		return status.Errorf(codes.Unavailable, "the address index is still catching up: it is at block %d of %d, try again later", tip, node)
+	}
+	return nil
 }
 
 // verdict is the node's last answer for one address version. It holds for every address of the
 // version (the checksum is checked here), so a request with many addresses costs at most one node
 // call per version, six in all, and no more in any verdictTTL.
 type verdict struct {
+	done  chan struct{} // closed when the node has answered or failed; the rest is set before
 	known bool
-	at    time.Time
+	err   error
+	until time.Time
 }
 
-const verdictTTL = time.Minute
+const (
+	verdictTTL = time.Minute
+	failureTTL = 5 * time.Second
+)
 
+// Requests that need the same answer at the same time wait for one call.
 func (s *Server) known(ctx context.Context, version [3]byte, a string) (bool, error) {
-	s.mu.Lock()
-	v, ok := s.verdicts[version]
-	s.mu.Unlock()
-	if ok && time.Since(v.at) < verdictTTL {
-		return v.known, nil
-	}
 	if s.KnowsAddress == nil {
 		return false, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	known, err := s.KnowsAddress(ctx, a)
-	if err != nil {
-		return false, err
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.verdicts == nil {
-		s.verdicts = map[[3]byte]verdict{}
+	v := s.verdicts[version]
+	if v != nil {
+		select {
+		case <-v.done:
+			if time.Now().After(v.until) {
+				v = nil
+			}
+		default:
+		}
 	}
-	s.verdicts[version] = verdict{known, time.Now()}
-	return known, nil
+	if v == nil {
+		v = &verdict{done: make(chan struct{})}
+		if s.verdicts == nil {
+			s.verdicts = map[[3]byte]*verdict{}
+		}
+		s.verdicts[version] = v
+		go func(ctx context.Context) { // not the first client's to cancel
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			v.known, v.err = s.KnowsAddress(ctx, a)
+			v.until = time.Now().Add(verdictTTL)
+			if v.err != nil {
+				v.until = time.Now().Add(failureTTL)
+				log.Printf("serve: validateaddress: %v", v.err)
+			}
+			close(v.done)
+		}(context.WithoutCancel(ctx))
+	}
+	s.mu.Unlock()
+	select {
+	case <-v.done:
+		return v.known, v.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 // normalise returns the index keys of the addresses a request names, and for each key that is not
-// itself an address the address the client used. A Bonsai or multisig address fails the request when
-// the node does not know it or the index has not read every block for it yet: "no coins" is only ever
-// said of an address that was looked up.
+// itself an address the address the client used. The request fails while the index is too far behind the
+// node, and for a Bonsai or multisig address also when the node does not know it or the index has not
+// read every block for it yet: "no coins" is only ever said of an address that was looked up.
 func (s *Server) normalise(ctx context.Context, in []string) (keys []string, shown map[string]string, err error) {
 	keys = make([]string, 0, len(in))
 	shown = map[string]string{}
@@ -78,19 +133,23 @@ func (s *Server) normalise(ctx context.Context, in []string) (keys []string, sho
 		if err != nil {
 			return nil, nil, status.Errorf(codes.InvalidArgument, "Invalid address: %s", a)
 		}
+		keys = append(keys, t)
+	}
+	if err := s.fresh(ctx); err != nil {
+		return nil, nil, err
+	}
+	for i, a := range in {
 		if key, version, ok := addr.Key(a); ok {
 			known, err := s.known(ctx, version, a)
 			if err != nil {
-				log.Printf("serve: validateaddress: %v", err)
 				return nil, nil, status.Errorf(codes.Unavailable, "cannot check %s: the node does not answer", a)
 			}
 			if !known {
 				return nil, nil, status.Errorf(codes.InvalidArgument, "Invalid address: %s: the node does not know this address form on its network", a)
 			}
-			t = key
+			keys[i] = key
 			shown[key] = a
 		}
-		keys = append(keys, t)
 	}
 	if len(shown) > 0 {
 		done, err := s.Store.PQFormsIndexed(ctx)

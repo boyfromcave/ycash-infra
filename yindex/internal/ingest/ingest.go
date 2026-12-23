@@ -5,7 +5,9 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/boyfromcave/ycash-infra/yindex/internal/rpc"
@@ -28,11 +30,19 @@ type Index interface {
 	Apply(ctx context.Context, b *rpc.Block) error
 	Rewind(ctx context.Context, h int64) error
 	NextRescan(ctx context.Context) (int64, error)
-	Rescan(ctx context.Context, b *rpc.Block) error
+	Rescan(ctx context.Context, blocks []*rpc.Block) error
 }
 
-// rescanStep is how many stored blocks one step reads again: few enough that the tip stays fresh.
-const rescanStep = 200
+// Reading older blocks again (rescan) shares the node with everything else. It works for at most
+// rescanSlice, then rests in proportion to the time the work took: a node that is idle answers fast, so
+// more blocks fit in a slice; a busy one slows it down by itself. A new block never waits longer than
+// one slice and one batch.
+const (
+	rescanBatch          = 32 // blocks per transaction
+	rescanSlice          = time.Second
+	DefaultRescanDuty    = 75 // percent of the time spent reading
+	DefaultRescanFetches = 4  // blocks fetched from the node at once
+)
 
 var (
 	_ Node  = (*rpc.Client)(nil)
@@ -45,6 +55,9 @@ type Ingester struct {
 	Poll  time.Duration
 	// Height the index is at, for /ready and metrics.
 	Height int64
+	// RescanDuty (percent, 1..100) and RescanFetches set the pace of rescan; 0 = the default.
+	RescanDuty, RescanFetches int
+	pause                     time.Duration // after a slice of rescan with more to do, instead of Poll
 }
 
 func (g *Ingester) Run(ctx context.Context) error {
@@ -61,7 +74,7 @@ func (g *Ingester) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(g.Poll):
+		case <-time.After(g.wait()):
 		}
 	}
 }
@@ -76,6 +89,7 @@ func (g *Ingester) step(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	g.pause = 0
 	// Reorg check: the node's hash at our tip must be ours. A node shorter than the index
 	// (invalidateblock, or a pool member still catching up) is checked at its own tip: the
 	// same hash there means our extra blocks are not yet contradicted (nothing to do until the
@@ -133,34 +147,75 @@ func (g *Ingester) step(ctx context.Context) error {
 	return g.rescan(ctx, nodeH)
 }
 
+// wait is the pause before the next step: Poll, or less while rescan has work left.
+func (g *Ingester) wait() time.Duration {
+	if g.pause > 0 {
+		return min(g.pause, g.Poll)
+	}
+	return g.Poll
+}
+
 // rescan reads again, lowest first, blocks that an older yindex stored without their Bonsai and
-// multisig outputs (schema.sql, blocks.pqforms). It returns at once when there are none.
+// multisig outputs (schema.sql, blocks.pqforms), for one rescanSlice. It returns at once when there
+// are none. A block the node has replaced ends it: the next step rewinds.
 func (g *Ingester) rescan(ctx context.Context, nodeH int64) error {
-	for i := 0; i < rescanStep; i++ {
-		h, err := g.Store.NextRescan(ctx)
-		if err != nil || h < 0 || h > nodeH {
+	start := time.Now()
+	for time.Since(start) < rescanSlice {
+		next, err := g.Store.NextRescan(ctx)
+		if err != nil || next < 0 || next > nodeH {
 			return err
 		}
-		ours, err := g.Store.HashAt(ctx, h)
+		blocks, err := g.fetch(ctx, next, min(next+rescanBatch-1, nodeH))
 		if err != nil {
 			return err
 		}
-		theirs, err := g.RPC.BlockHash(ctx, h)
-		if err != nil || theirs != ours {
-			return err // a reorg: the next step rewinds
-		}
-		b, err := g.RPC.Block(ctx, ours)
-		if err != nil {
+		if err := g.Store.Rescan(ctx, blocks); errors.Is(err, store.ErrNotStored) {
+			return nil
+		} else if err != nil {
 			return err
 		}
-		if err := g.Store.Rescan(ctx, b); err != nil {
-			return err
-		}
-		if h%10000 == 0 || h == nodeH {
-			log.Printf("ingest: read block %d of %d again for Bonsai and multisig outputs", h, nodeH)
+		if last := next + int64(len(blocks)) - 1; last/10000 != (next-1)/10000 || last == nodeH {
+			log.Printf("ingest: read block %d of %d again for Bonsai and multisig outputs", last, nodeH)
 		}
 	}
+	duty := g.RescanDuty
+	if duty < 1 || duty > 100 {
+		duty = DefaultRescanDuty
+	}
+	g.pause = max(time.Since(start)*time.Duration(100-duty)/time.Duration(duty), time.Millisecond)
 	return nil
+}
+
+// fetch gets the node's blocks from..to, a few at a time.
+func (g *Ingester) fetch(ctx context.Context, from, to int64) ([]*rpc.Block, error) {
+	n := g.RescanFetches
+	if n < 1 {
+		n = DefaultRescanFetches
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	blocks := make([]*rpc.Block, to-from+1)
+	slots := make(chan struct{}, n)
+	var wg sync.WaitGroup
+	for i := range blocks {
+		slots <- struct{}{}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			hash, err := g.RPC.BlockHash(ctx, from+int64(i))
+			if err == nil {
+				blocks[i], err = g.RPC.Block(ctx, hash)
+			}
+			if err != nil {
+				cancel(err)
+			}
+		}()
+	}
+	wg.Wait()
+	return blocks, context.Cause(ctx)
 }
 
 func (g *Ingester) forkPoint(ctx context.Context, from int64) (int64, error) {
