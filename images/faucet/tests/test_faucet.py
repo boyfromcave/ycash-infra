@@ -7,6 +7,7 @@ stand-in node (a JSON-RPC server in this process), and that the regtest mode kee
 Run: python3 -I -m unittest discover -s images/faucet/tests -v
 """
 
+import base64
 import hashlib
 import http.server
 import json
@@ -47,7 +48,8 @@ class Node:
     def __init__(self):
         self.chain = "test"
         self.profile = "fast"
-        self.withdraw_only = None          # getblockchaininfo.saplingWithdrawOnly, when the network has the height
+        self.no_deposit = None             # getblockchaininfo.saplingNoDeposit, when the network has the height
+        self.no_deposit_field = "saplingNoDeposit"   # a node up to 6.25.0-beta6: saplingWithdrawOnly
         self.balances = {}                 # z_getbalance per address (default 50 YEC)
         self.blocks = 600000               # getblockchaininfo.blocks
         self.any_taddr_op = ("success", None)   # z_sendmany ANY_TADDR's operation: status, error message
@@ -70,7 +72,7 @@ class Node:
                     "getrawmempool": [],
                     "getblockchaininfo": dict({"chain": node.chain, "testnetprofile": node.profile},
                                               blocks=node.blocks,
-                                              **({"saplingWithdrawOnly": node.withdraw_only} if node.withdraw_only else {})),
+                                              **({node.no_deposit_field: node.no_deposit} if node.no_deposit else {})),
                     "z_listaddresses": [SOURCE],
                     "z_getbalance": node.balances.get(p[0], 50.0) if m == "z_getbalance" else None,
                     "validateaddress": validate(str(p[0])) if p else None,
@@ -315,13 +317,13 @@ class Sweep(unittest.TestCase):
         (lock, _unlock) = [p for m, p in self.calls if m == "lockunspent"]
         self.assertEqual(sorted(int(c["txid"], 16) for c in lock[1]), list(range(20)))   # the 20 smallest held back
 
-    def test_no_sweep_into_sapling_once_withdraw_only(self):
+    def test_no_sweep_into_sapling_once_no_deposit(self):
         self.coin(1, 10000000, 5)
         self.F._probe["sapling_closed"] = 1
         self.assertIsNone(self.F.maybe_sweep())          # one small coin: nothing to consolidate
         self.assertEqual(self.merges(), [])
 
-    def test_consolidates_small_coins_t_to_t_once_withdraw_only(self):
+    def test_consolidates_small_coins_t_to_t_once_no_deposit(self):
         self.F._probe["sapling_closed"] = 1
         self.F.AMOUNT_ZAT = 100000000
         small = [self.coin(i, 10000, 5) for i in range(20)]
@@ -654,12 +656,14 @@ def utxo(n, zat, conf=5, address=TADDR, **kw):
                  "confirmations": conf, "spendable": True}, **kw)
 
 
-class WithdrawOnly(unittest.TestCase):
-    """From the Sapling withdraw-only height (getblockchaininfo.saplingWithdrawOnly.nextblock)."""
+class NoDeposit(unittest.TestCase):
+    """From the Sapling no-deposit height (getblockchaininfo.saplingNoDeposit.nextblock)."""
+    FIELD = "saplingNoDeposit"
 
     def setUp(self):
         self.node = Node()
-        self.node.withdraw_only = {"height": 536224, "nextblock": True}
+        self.node.no_deposit_field = self.FIELD
+        self.node.no_deposit = {"height": 536224, "nextblock": True}
         self.node.blocks = 536252
 
     def tearDown(self):
@@ -690,7 +694,7 @@ class WithdrawOnly(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(self.calls("z_mergetoaddress"), [])
         self.assertEqual(self.calls("z_shieldcoinbase"), [])
-        self.assertIn("faucet_sapling_withdraw_only 1", f.get("/metrics")[1])
+        self.assertIn("faucet_sapling_no_deposit 1", f.get("/metrics")[1])
 
     def test_change_on_a_fresh_address_is_spent_again_and_others_are_held_back(self):
         # after a first payment the wallet's change sits on a fresh address, not on payTo
@@ -764,8 +768,8 @@ class WithdrawOnly(unittest.TestCase):
         self.assertEqual(code, 202, body)
         self.assertEqual(f.get(f"/send?addr={ZADDR}", xff="203.0.113.98")[0], 429)
 
-    def test_before_withdraw_only_a_sapling_failure_after_build_is_unknown_too(self):
-        self.node.withdraw_only = None
+    def test_before_no_deposit_a_sapling_failure_after_build_is_unknown_too(self):
+        self.node.no_deposit = None
         self.node.sapling_op = ("failed", "tx too large")
         f = self.start()
         code, body = f.get(f"/send?addr={TADDR}", xff="203.0.113.97")
@@ -800,24 +804,24 @@ class WithdrawOnly(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual(self.node.sends()[1][0], "ANY_TADDR")
 
-    def test_info_reports_withdraw_only(self):
+    def test_info_reports_no_deposit(self):
         self.node.balances[SOURCE] = 0.0
         f = self.start()
         info = json.loads(f.get("/info")[1])
-        self.assertEqual(info["saplingWithdrawOnly"], {"height": 536224, "active": True})
+        self.assertEqual(info["saplingNoDeposit"], {"height": 536224, "active": True})
         self.assertFalse(info["saplingAvailable"])
         self.assertTrue(info["available"])        # payTo's 50 YEC coin still pays transparent and post-quantum
 
     def test_closes_a_few_blocks_early(self):
-        self.node.withdraw_only = {"height": 536224, "nextblock": False}
+        self.node.no_deposit = {"height": 536224, "nextblock": False}
         self.node.blocks = 536213                 # next block 536,214 = the height less 10
         f = self.start(SWEEP_FROM=TADDR)
-        self.assertTrue(json.loads(f.get("/info")[1])["saplingWithdrawOnly"]["active"])
+        self.assertTrue(json.loads(f.get("/info")[1])["saplingNoDeposit"]["active"])
         time.sleep(0.5)
         self.assertEqual(self.calls("z_mergetoaddress"), [])
 
     def test_height_set_but_not_reached_changes_nothing(self):
-        self.node.withdraw_only = {"height": 536224, "nextblock": False}
+        self.node.no_deposit = {"height": 536224, "nextblock": False}
         self.node.blocks = 536152
         f = self.start(SWEEP_FROM=TADDR)
         for _ in range(100):           # the first sweep, before any payment holds the lock
@@ -832,7 +836,78 @@ class WithdrawOnly(unittest.TestCase):
         code, body = f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.50")
         self.assertEqual(code, 200, body)
         self.assertEqual(self.node.sends()[0][0], SOURCE)
-        self.assertFalse(json.loads(f.get("/info")[1])["saplingWithdrawOnly"]["active"])
+        self.assertFalse(json.loads(f.get("/info")[1])["saplingNoDeposit"]["active"])
+
+
+    def test_the_old_metric_and_info_names_are_gone(self):
+        f = self.start()
+        self.assertNotIn("saplingWithdrawOnly", f.get("/info")[1])
+        self.assertNotIn("withdraw_only", f.get("/metrics")[1])
+
+
+class NoDepositOldNode(NoDeposit):
+    """All of the above against a node up to 6.25.0-beta6, which calls the field saplingWithdrawOnly."""
+    FIELD = "saplingWithdrawOnly"
+
+
+class NoDepositField(unittest.TestCase):
+    """The field's two names, both, neither (in-process)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.F = load_module(FAUCET_MODE="testnet")
+
+    def closed(self, **fields):
+        self.F.rpc = lambda m, *p, timeout=None: dict({"chain": "test", "blocks": 100}, **fields)
+        self.F.log = lambda msg: None
+        self.F.check_chain()
+        return self.F.sapling_closed(), self.F._probe["sapling_nd_height"]
+
+    def test_new_old_both_and_missing(self):
+        on, off = {"height": 90, "nextblock": True}, {"height": 5000, "nextblock": False}
+        self.assertEqual(self.closed(saplingNoDeposit=on), (True, 90))
+        self.assertEqual(self.closed(saplingNoDeposit=off), (False, 5000))
+        self.assertEqual(self.closed(saplingWithdrawOnly=on), (True, 90))
+        self.assertEqual(self.closed(saplingWithdrawOnly=off), (False, 5000))
+        self.assertEqual(self.closed(saplingNoDeposit=on, saplingWithdrawOnly=off), (True, 90))    # the new name wins
+        self.assertEqual(self.closed(), (False, None))                                              # no height on this network
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class Page(unittest.TestCase):
+    """testnet.js against the /info the faucet serves, with a stand-in document (Node.js, no browser)."""
+
+    SHIM = """
+const els = {};
+globalThis.document = { getElementById: (id) => (els[id] ??= { hidden: true, textContent: "" }) };
+globalThis.location = { pathname: "/" };
+globalThis.setInterval = () => {};
+const info = JSON.parse(process.argv[1]);
+globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify(info) });
+await import("data:text/javascript;base64," + process.argv[2]);
+await new Promise((r) => setTimeout(r, 50));
+console.log(JSON.stringify({ hidden: els.saplingnote.hidden, note: els.saplingnote.textContent, tip: els.tip.textContent }));
+"""
+
+    def note(self, field, value):
+        node = Node()
+        self.addCleanup(node.srv.shutdown)
+        node.no_deposit_field, node.no_deposit, node.blocks = field, value, 536252
+        f = Faucet(node, FAUCET_MODE="testnet", FAUCET_PROFILE="fast")
+        self.addCleanup(f.stop)
+        info, js = f.get("/info")[1], f.get("/testnet.js")[1]
+        out = subprocess.run(["node", "--input-type=module", "-e", self.SHIM, info, base64.b64encode(js.encode()).decode()],
+                             capture_output=True, text=True, timeout=30, check=True).stdout
+        got = json.loads(out)
+        self.assertEqual(got["tip"], 600000)       # the page read /info
+        return got
+
+    def test_the_notice_shows_for_either_name_of_the_node_field_and_not_without_a_height(self):
+        for field in ("saplingNoDeposit", "saplingWithdrawOnly"):
+            got = self.note(field, {"height": 536224, "nextblock": True})
+            self.assertFalse(got["hidden"], field)
+            self.assertIn("From block 536224 this network no longer accepts deposits into Sapling", got["note"])
+        self.assertTrue(self.note("saplingNoDeposit", None)["hidden"])
 
 
 class Regtest(unittest.TestCase):

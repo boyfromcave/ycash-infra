@@ -10,8 +10,9 @@ testnet: the public faucet of one Ycash testnet (charts/ycash-testnet faucet.ena
 testnet plan §6.2). It pays a fixed amount of testnet YEC from the Sapling address of its own wallet
 node (restored from a recovery phrase the operator mounts as a Secret; this process never sees the
 phrase) and nothing else: no mining, no reorg, no node address, no free amounts. From the node's
-Sapling withdraw-only height (getblockchaininfo.saplingWithdrawOnly.nextblock; no value may enter
-Sapling; SAPLING_CLOSE_EARLY_BLOCKS before it) it no longer sweeps or shields into Sapling: a
+Sapling no-deposit height (called withdraw-only up to 6.25.0-beta6; getblockchaininfo.saplingNoDeposit,
+or an older node's name of that field, see no_deposit_info; no value may enter Sapling;
+SAPLING_CLOSE_EARLY_BLOCKS before it) it no longer sweeps or shields into Sapling: a
 transparent or post-quantum recipient is paid from the wallet's transparent coins first (ANY_TADDR,
 the coins chosen as the sweep chooses them, so change anywhere in the wallet is found again), then
 from the Sapling address; a Sapling recipient only from the Sapling address (Sapling to Sapling stays
@@ -111,17 +112,17 @@ SWEEP_MAX_INPUTS = 50
 # A bound on the merge's fee, high enough for either -feepolicy: ZIP 317's 5,000 zat per logical action
 # (each input, and the two Sapling outputs the builder pads to). A sweep worth no more is not made.
 SWEEP_FEE_PER_ACTION_ZAT = 5000
-# Sapling withdraw-only (see the module doc): the faucet treats Sapling as closed this many blocks before
+# Sapling no-deposit (see the module doc): the faucet treats Sapling as closed this many blocks before
 # the node's height, so a shield or sweep it sends just before cannot be mined at or above it.
 SAPLING_CLOSE_EARLY_BLOCKS = int(os.environ.get("SAPLING_CLOSE_EARLY_BLOCKS", "10"))
-# The fee bound of a transparent payment from withdraw-only on, an upper bound under either -feepolicy:
+# The fee bound of a transparent payment from no-deposit on, an upper bound under either -feepolicy:
 # Ycash ZIP 317 (src/zip317.h MARGINAL_FEE 500 per logical action, 2 grace actions; transparent actions
 # are max(input bytes / 150, output bytes / 34), rounded up) is 500 x max(3, inputs), since the outputs
 # are a post-quantum payee (44 bytes) and P2PKH change (34 bytes) = 78 bytes = 3 actions and a P2PKH input
 # is one; the default peroutput policy charges a flat 1,000 zat, which is lower.
 TRANSPARENT_FEE_PER_ACTION_ZAT = 500
 TRANSPARENT_OUTPUT_ACTIONS = 3
-# From withdraw-only on the sweep consolidates instead (t to t into the first SWEEP_FROM address): only
+# From no-deposit on the sweep consolidates instead (t to t into the first SWEEP_FROM address): only
 # when at least this many coins below one payment are ripe, so the coins one payment can take grow.
 CONSOLIDATE_MIN_COINS = int(os.environ.get("CONSOLIDATE_MIN_COINS", "10"))
 # How long a payment's operation is waited for; after that its outcome is unknown (see Unsettled).
@@ -148,7 +149,7 @@ _lock = threading.Lock()          # one acting request at a time, and the rate l
 _last_act = 0.0
 _counters = {"requests": 0, "acts": 0, "limited": 0, "errors": 0, "refused": 0, "unsettled": 0}
 _probe = {"height": None, "seconds": None, "mempool": None, "ok": 0, "balance": None, "chain_ok": 0,
-          "sapling_closed": 0, "sapling_wo_height": None, "t_balance": None}
+          "sapling_closed": 0, "sapling_nd_height": None, "t_balance": None}
 
 
 class RpcError(RuntimeError):
@@ -559,6 +560,12 @@ _last_sweep = 0.0
 _swept_total = 0
 
 
+def no_deposit_info(info):
+    """getblockchaininfo's Sapling no-deposit object ({height, nextblock}); {} where the network has no such
+    height. Up to 6.25.0-beta6 the node calls the field saplingWithdrawOnly: read the new name, then that one."""
+    return info.get("saplingNoDeposit") or info.get("saplingWithdrawOnly") or {}
+
+
 def check_chain():
     """Refuse to pay unless the node is on a testnet (chain "test") and, with FAUCET_PROFILE, on that one."""
     info = rpc("getblockchaininfo", timeout=10)
@@ -566,21 +573,21 @@ def check_chain():
         raise RpcError(f"the node reports chain {info.get('chain')!r}, not test: refusing to pay")
     if FAUCET_PROFILE and info.get("testnetprofile") != FAUCET_PROFILE:
         raise RpcError(f"the node is on testnet profile {info.get('testnetprofile')!r}, not {FAUCET_PROFILE!r}: refusing to pay")
-    # Sapling withdraw-only (ycashd doc/yugen-node.md): present only where the network has the height;
+    # Sapling no-deposit (ycashd doc/yugen-node.md): present only where the network has the height;
     # nextblock = the next block is at or above it, so nothing may add value to Sapling any more
-    wo = info.get("saplingWithdrawOnly") or {}
-    early = wo.get("height") is not None and info.get("blocks") is not None and \
-        int(info["blocks"]) + 1 >= int(wo["height"]) - SAPLING_CLOSE_EARLY_BLOCKS
-    closed = 1 if (wo.get("nextblock") or early) else 0
+    nd = no_deposit_info(info)
+    early = nd.get("height") is not None and info.get("blocks") is not None and \
+        int(info["blocks"]) + 1 >= int(nd["height"]) - SAPLING_CLOSE_EARLY_BLOCKS
+    closed = 1 if (nd.get("nextblock") or early) else 0
     if closed and not _probe["sapling_closed"]:
-        log(f"Sapling is withdraw-only from height {wo.get('height')}: no sweep or shielding into Sapling; "
+        log(f"Sapling no-deposit from height {nd.get('height')}: no sweep or shielding into Sapling; "
             "transparent and post-quantum requests are paid from the wallet's transparent coins first, Sapling ones while the Sapling address lasts")
-    _probe["sapling_closed"], _probe["sapling_wo_height"] = closed, wo.get("height")
+    _probe["sapling_closed"], _probe["sapling_nd_height"] = closed, nd.get("height")
     return info
 
 
 def sapling_closed():
-    """The next block is at or above the Sapling withdraw-only height (as the last check_chain saw it)."""
+    """The next block is at or above the Sapling no-deposit height (as the last check_chain saw it)."""
     return bool(_probe["sapling_closed"])
 
 
@@ -693,7 +700,7 @@ def maybe_sweep(now=None):
         _last_sweep = now
         check_chain()
         if sapling_closed():
-            # a merge into Sapling is a deposit, refused from the withdraw-only height. Instead the small
+            # a merge into Sapling is a deposit, refused from the no-deposit height. Instead the small
             # payTo coins (each below one payment) are consolidated t to t into the first SWEEP_FROM address,
             # so that pay_transparent's 50 inputs cover a payment; payTo's coins otherwise stay where they are
             if _pending:
@@ -781,7 +788,7 @@ def settle_pending(now=None):
 
 
 def pay_transparent(addr, kind, zat):
-    """From withdraw-only on: pay a transparent or post-quantum recipient from the wallet's transparent
+    """From no-deposit on: pay a transparent or post-quantum recipient from the wallet's transparent
     coins (z_sendmany ANY_TADDR, the coins of transparent_plan, the others locked around it; the change
     goes to a transparent address of the wallet, which ANY_TADDR spends again). None when nothing was sent
     and Sapling may pay instead: the coins cannot cover it, the node's selection found too little, or the
@@ -818,15 +825,15 @@ def pay_transparent(addr, kind, zat):
 
 
 def check_payable(kind):
-    """From withdraw-only on, before the request takes the rate-limit slot: a Sapling recipient needs the
+    """From no-deposit on, before the request takes the rate-limit slot: a Sapling recipient needs the
     Sapling address to cover one payment, else the plain-language refusal."""
     if sapling_closed() and kind == "sapling" and private_balance(source_address()) < AMOUNT_ZAT / 1e8 + 0.001:
-        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
+        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_nd_height"]))
 
 
 def testnet_pay(addr, kind, zat):
     """z_sendmany from the faucet's Sapling address; shields the wallet's coinbase first when short.
-    From the Sapling withdraw-only height nothing is shielded or swept into Sapling: a transparent or
+    From the Sapling no-deposit height nothing is shielded or swept into Sapling: a transparent or
     post-quantum recipient is paid from the wallet's transparent coins (pay_transparent) when they cover
     it, else from the Sapling address; a Sapling recipient only from the Sapling address (vb > 0: a
     withdrawal, valid), refused in plain words when it is too low (check_payable)."""
@@ -848,9 +855,9 @@ def testnet_pay(addr, kind, zat):
     if private_balance(src) >= need:
         return _pay_from(src, addr, kind, yec, 1, policy)
     if kind == "sapling":
-        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_wo_height"]))
-    raise RpcError("short: neither the transparent coins nor the Sapling address can cover a payment (Sapling is "
-                   "withdraw-only: fund the faucet at a transparent address of its wallet, or Sapling to Sapling)")
+        raise Refused(SAPLING_CLOSED_MESSAGE.format(height=_probe["sapling_nd_height"]))
+    raise RpcError("short: neither the transparent coins nor the Sapling address can cover a payment (Sapling "
+                   "no-deposit is in force: fund the faucet at a transparent address of its wallet, or Sapling to Sapling)")
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -1006,7 +1013,7 @@ class H(http.server.BaseHTTPRequestHandler):
                       "# TYPE faucet_daily_cap_zat gauge", f"faucet_daily_cap_zat {DAILY_CAP_ZAT}",
                       "# TYPE faucet_amount_zat gauge", f"faucet_amount_zat {AMOUNT_ZAT}",
                       "# TYPE faucet_swept_zat_total counter", f"faucet_swept_zat_total {_swept_total}",
-                      "# TYPE faucet_sapling_withdraw_only gauge", f"faucet_sapling_withdraw_only {_probe['sapling_closed']}"]
+                      "# TYPE faucet_sapling_no_deposit gauge", f"faucet_sapling_no_deposit {_probe['sapling_closed']}"]
             if _probe["balance"] is not None:
                 lines += ["# TYPE faucet_balance_zat gauge", f"faucet_balance_zat {_probe['balance']}"]
             if _probe["sapling_closed"] and _probe["t_balance"] is not None:
@@ -1038,8 +1045,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                     "perAddress": {"limit": PER_ADDR_LIMIT, "windowSeconds": PER_ADDR_WINDOW},
                                     "available": bool(_probe["chain_ok"]) and any_ok,
                                     "saplingAvailable": bool(_probe["chain_ok"]) and sapling_ok,
-                                    "saplingWithdrawOnly": {"height": _probe["sapling_wo_height"],
-                                                            "active": bool(_probe["sapling_closed"])},
+                                    "saplingNoDeposit": {"height": _probe["sapling_nd_height"],
+                                                         "active": bool(_probe["sapling_closed"])},
                                     "params": PARAMS_ENABLED})
         if path == "/challenge":
             return self._json(200, {"challenge": new_challenge() if POW_BITS > 0 else "", "bits": POW_BITS})

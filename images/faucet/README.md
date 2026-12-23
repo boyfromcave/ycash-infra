@@ -35,10 +35,11 @@ cover the merge's fee (5,000 zat per input and per Sapling output), the cycle do
 nothing. It sweeps nothing on any chain but the testnet profile it is set to. Empty `SWEEP_FROM`
 (the default) = off.
 
-**Sapling withdraw-only (testnet mode).** From a network's Sapling withdraw-only height (ycashd
-`doc/yugen-node.md`, "Sapling withdraw-only") no transaction may add value to Sapling. The faucet
-reads `getblockchaininfo.saplingWithdrawOnly` at every payment and sweep (no height is written here;
-a network without the height has no such field and nothing changes) and treats Sapling as closed
+**Sapling no-deposit (called withdraw-only up to 6.25.0-beta6; testnet mode).** From a network's
+Sapling no-deposit height (ycashd `doc/yugen-node.md`, "Sapling no-deposit") no transaction may add
+value to Sapling. The faucet reads `getblockchaininfo.saplingNoDeposit` at every payment and sweep, or
+`saplingWithdrawOnly`, the name a node up to 6.25.0-beta6 gives that field (no height is written here;
+a network without the height has neither field and nothing changes) and treats Sapling as closed
 from `nextblock`, or already `SAPLING_CLOSE_EARLY_BLOCKS` (10) blocks before the height, so a shield
 or sweep sent just before it cannot be mined across it. Once closed:
 
@@ -81,10 +82,10 @@ or sweep sent just before it cannot be mined across it. Once closed:
   transparent address instead. The visitor's limits are not used up, and
   `faucet_requests_total{kind="refused"}` counts it;
 - nothing is shielded into Sapling (`z_shieldcoinbase` would be refused);
-- `/info` carries `saplingWithdrawOnly` (`height`, and `active`, the faucet's own state, so it turns
+- `/info` carries `saplingNoDeposit` (`height`, and `active`, the faucet's own state, so it turns
   true with the early close, before the node's `nextblock`) and `saplingAvailable`. `available` also
   counts what the transparent coins can pay in one transaction (the same rule, net of the fee bound).
-  The page says so, and `/metrics` adds `faucet_sapling_withdraw_only` and
+  The page says so, and `/metrics` adds `faucet_sapling_no_deposit` and
   `faucet_transparent_payable_zat`.
 
 To top the faucet up from then on, send to a transparent address of its wallet (`payTo`), or Sapling
