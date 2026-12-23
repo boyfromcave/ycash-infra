@@ -14,7 +14,7 @@
 #                      (a mainnet import needs room for the bundle, the framed copy and the datadir:
 #                      about three times the history; a self-hosted label for the full history),
 #                      optionally the node commits and the full leg.
-#   push / pull_request on this workflow or bundles/prefix/import/: the unit job only (frame.py tests,
+#   pull_request on this workflow or bundles/prefix/import/: the unit job only (frame.py tests,
 #                      import.sh against the stand-in node, mainnet included), no node and no bundle.
 #
 # Security: the bundle is data only; frame.py (from this checkout) checks SHA256SUMS, the manifest,
@@ -52,11 +52,6 @@ on:
         description: 'ycash-dd commit (its yellowback-tests node-bin artifact is used)'
         type: string
         default: 'fec0be1d1152b66f331429bcf4be8cfe85ad0572'
-  push:
-    branches: [upgrade/vault]
-    paths:
-      - .github/workflows/mainnet-prefix-import.yml
-      - bundles/prefix/import/**
   pull_request:
     paths:
       - .github/workflows/mainnet-prefix-import.yml

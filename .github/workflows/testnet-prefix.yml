@@ -4,7 +4,7 @@
 # In plain words: the new Ycash testnet starts from a copy of Zcash's public testnet history.
 # This job makes that copy in public: it runs a Zcash node (Zebra) pinned by digest, copies the
 # blocks out, checks every block against Zcash's own published checkpoints and Ycash's, and packs
-# them so that anyone who reruns it gets the same files byte for byte. On a push or a pull request
+# them so that anyone who reruns it gets the same files byte for byte. On a pull request
 # it only does a small smoke run (blocks 0..4,799); the full run and the release are started by
 # hand (workflow_dispatch).
 #
@@ -17,9 +17,6 @@
 #            (refuses if it exists)
 name: testnet-prefix
 on:
-  push:
-    branches: [upgrade/vault]
-    paths: [bundles/prefix/**, .github/workflows/testnet-prefix.yml]
   pull_request:
     paths: [bundles/prefix/**, .github/workflows/testnet-prefix.yml]
   workflow_dispatch:

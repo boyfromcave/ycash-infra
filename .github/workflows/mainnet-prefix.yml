@@ -13,7 +13,7 @@
 # hours any GitHub-hosted job (larger runners included) may run, so the full harvest needs a
 # self-hosted runner (the `runner` input, for example an EC2 instance registered with a label) or
 # runs outside Actions with bundles/prefix/run-local-mainnet.sh on EC2 (README.md, "Mainnet
-# history"). On a push or a pull request this job does a small smoke run on a hosted runner
+# history"). On a pull request this job does a small smoke run on a hosted runner
 # (blocks 0..20,000, which is below every newer-block concern).
 #
 # Jobs:
@@ -29,9 +29,6 @@
 #                   the runner's own credentials are used, e.g. an EC2 instance profile)
 name: mainnet-prefix
 on:
-  push:
-    branches: [upgrade/vault]
-    paths: [bundles/prefix/**, .github/workflows/mainnet-prefix.yml]
   pull_request:
     paths: [bundles/prefix/**, .github/workflows/mainnet-prefix.yml]
   workflow_dispatch:
@@ -106,7 +103,7 @@ jobs:
 
   harvest:
     needs: test
-    # Connects to Ycash mainnet peers: only when started by hand, never on a push or a PR.
+    # Connects to Ycash mainnet peers: only when started by hand, never on a PR.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '120') }}
