@@ -46,7 +46,7 @@ func TestGetAddressUtxosCoinbase(t *testing.T) {
 		cbID, spID, v4+strings.Repeat("00", 32)+"ffffffff", v4+"ab"+strings.Repeat("00", 31)+"00000000"); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: st}
+	s := &Server{Store: st, Tip: at(2), NodeTip: node(2), MaxLag: DefaultMaxLag}
 	r, err := s.GetAddressUtxos(ctx, &walletrpc.GetAddressUtxosArg{Addresses: []string{a}})
 	if err != nil {
 		t.Fatal(err)

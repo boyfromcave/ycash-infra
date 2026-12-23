@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/boyfromcave/ycash-infra/yindex/internal/rpc"
+	"github.com/boyfromcave/ycash-infra/yindex/internal/store"
 )
 
 // fakeNode is a chain of blocks the test rewrites to stage a reorg; the hashes name the branch.
@@ -38,8 +40,31 @@ func (n *fakeNode) extend(from int64, tag string, count int) {
 
 // fakeIndex records every Apply and Rewind, and keeps the hash chain the store would hold.
 type fakeIndex struct {
-	hashes []string
-	log    []string
+	hashes  []string
+	log     []string
+	waiting []int64 // blocks an older yindex stored, lowest first
+}
+
+func (s *fakeIndex) NextRescan(context.Context) (int64, error) {
+	if len(s.waiting) == 0 {
+		return -1, nil
+	}
+	return s.waiting[0], nil
+}
+func (s *fakeIndex) Rescan(_ context.Context, blocks []*rpc.Block) error {
+	for i, b := range blocks {
+		if b.Height != s.waiting[i] {
+			return fmt.Errorf("rescan %s, want height %d", b.Hash, s.waiting[i])
+		}
+		if b.Hash != s.hashes[b.Height] {
+			return store.ErrNotStored
+		}
+	}
+	s.waiting = s.waiting[len(blocks):]
+	for _, b := range blocks {
+		s.log = append(s.log, "rescan "+b.Hash)
+	}
+	return nil
 }
 
 func (s *fakeIndex) Tip(context.Context) (int64, string, error) {
@@ -63,6 +88,9 @@ func (s *fakeIndex) Apply(_ context.Context, b *rpc.Block) error {
 	}
 	s.hashes = append(s.hashes, b.Hash)
 	s.log = append(s.log, "apply "+b.Hash)
+	if len(s.waiting) > 0 { // as store.Apply: a new block waits while a lower one does
+		s.waiting = append(s.waiting, b.Height)
+	}
 	return nil
 }
 func (s *fakeIndex) Rewind(_ context.Context, h int64) error {
@@ -161,5 +189,67 @@ func TestMovedUnderUs(t *testing.T) {
 	}
 	if len(idx.log) != 0 {
 		t.Fatalf("applied %v", idx.log)
+	}
+}
+
+// TestRescan: the blocks an older yindex stored are read again after the tip is reached, lowest first
+// and in order although they are fetched several at once; a batch with a block the node has replaced
+// waits for the rewind; a failed fetch writes nothing.
+func TestRescan(t *testing.T) {
+	const top = 3*rescanBatch + 5
+	node, idx := newChain(top), &fakeIndex{}
+	g := &Ingester{RPC: node, Store: idx, Poll: time.Hour}
+	if err := g.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for h := int64(0); h <= top; h++ {
+		idx.waiting = append(idx.waiting, h)
+	}
+	idx.log = nil
+	idx.hashes[2*rescanBatch+3] = "gone" // replaced on the node, below our tip
+	node.extend(top+1, "a", 1)
+	if err := g.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.log) != 2*rescanBatch+1 || idx.log[0] != fmt.Sprintf("apply a%d", top+1) || idx.log[1] != "rescan genesis" ||
+		idx.log[2*rescanBatch] != fmt.Sprintf("rescan a%d", 2*rescanBatch-1) || idx.waiting[0] != 2*rescanBatch {
+		t.Fatalf("%d entries, next %d: %v", len(idx.log), idx.waiting[0], idx.log)
+	}
+	if _, err := g.fetch(context.Background(), top, top+5); err == nil {
+		t.Fatal("blocks above the node's tip were fetched")
+	}
+	idx.hashes[2*rescanBatch+3] = node.chain[2*rescanBatch+3].Hash
+	if err := g.step(context.Background()); err != nil || len(idx.waiting) != 0 || g.wait() != g.Poll {
+		t.Fatalf("%v, %d waiting, next step in %v", err, len(idx.waiting), g.wait())
+	}
+}
+
+// slowIndex never runs out of blocks to read again.
+type slowIndex struct{ fakeIndex }
+
+func (s *slowIndex) NextRescan(context.Context) (int64, error) { return 0, nil }
+func (s *slowIndex) Rescan(context.Context, []*rpc.Block) error {
+	time.Sleep(20 * time.Millisecond)
+	return nil
+}
+
+// TestRescanPace: with more to do a step ends after about one slice, so a new block does not wait, and
+// the pause follows the time the work took and the configured share.
+func TestRescanPace(t *testing.T) {
+	for _, c := range []struct {
+		duty     int
+		min, max time.Duration
+	}{{100, 0, 2 * time.Millisecond}, {50, rescanSlice, 2 * rescanSlice}, {0, rescanSlice / 4, rescanSlice}} {
+		g := &Ingester{RPC: newChain(5), Store: &slowIndex{}, Poll: time.Hour, RescanDuty: c.duty}
+		start := time.Now()
+		if err := g.step(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took < rescanSlice || took > 3*rescanSlice {
+			t.Errorf("duty %d: a step of %v", c.duty, took)
+		}
+		if w := g.wait(); w < c.min || w > c.max {
+			t.Errorf("duty %d: a pause of %v, want %v to %v", c.duty, w, c.min, c.max)
+		}
 	}
 }

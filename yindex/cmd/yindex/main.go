@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -23,11 +25,28 @@ import (
 	"github.com/boyfromcave/ycash-infra/yindex/walletrpc"
 )
 
+// poll is how often the ingester and the servers ask the node for its height.
+const poll = 2 * time.Second
+
 func env(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
 	}
 	return def
+}
+
+// envInt reads a whole number from lo to hi; anything else stops the start, so a typing error does not
+// silently mean the default.
+func envInt(k string, def, lo, hi int) int {
+	v := os.Getenv(k)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		log.Fatalf("%s=%q: want a whole number from %d to %d", k, v, lo, hi)
+	}
+	return n
 }
 
 func main() {
@@ -47,8 +66,8 @@ func main() {
 
 	ready := func(context.Context) error { return st.Ping(ctx) }
 	// /metrics (Prometheus text format, no client library): the index tip, the node tip and the lag
-	// between them, for the kind demo's Grafana dashboard (plan §2 Demo). A failed read is left
-	// out rather than reported as 0.
+	// between them, for the kind demo's Grafana dashboard (plan §2 Demo), and how many blocks an older
+	// yindex left to read again (0 = done). A failed read is left out rather than reported as 0.
 	metrics := func(c context.Context, w http.ResponseWriter) {
 		c, cancel := context.WithTimeout(c, 3*time.Second)
 		defer cancel()
@@ -63,6 +82,13 @@ func main() {
 		if errT == nil && errN == nil {
 			fmt.Fprintf(w, "# TYPE yindex_lag_blocks gauge\nyindex_lag_blocks %d\n", node-tip)
 		}
+		if next, err := st.NextRescan(c); err == nil && errT == nil {
+			left := int64(0)
+			if next >= 0 {
+				left = tip - next + 1
+			}
+			fmt.Fprintf(w, "# TYPE yindex_reread_blocks_left gauge\nyindex_reread_blocks_left %d\n", left)
+		}
 	}
 	switch os.Args[1] {
 	case "ingest":
@@ -73,7 +99,9 @@ func main() {
 		} else if n > 0 || missing > 0 {
 			log.Printf("backfill coinbase: %d outputs set, %d transactions not stored (left NULL)", n, missing)
 		}
-		g := &ingest.Ingester{RPC: node, Store: st, Poll: 2 * time.Second}
+		g := &ingest.Ingester{RPC: node, Store: st, Poll: poll,
+			RescanDuty:    envInt("YINDEX_REREAD_DUTY_PERCENT", ingest.DefaultRescanDuty, 1, 100),
+			RescanFetches: envInt("YINDEX_REREAD_FETCHES", ingest.DefaultRescanFetches, 1, 64)}
 		go health(env("YINDEX_HTTP_ADDR", ":9071"), ready, metrics)
 		log.Fatal(g.Run(ctx))
 	case "serve":
@@ -82,7 +110,21 @@ func main() {
 			log.Fatal(err)
 		}
 		gs := grpc.NewServer()
-		walletrpc.RegisterCompactTxStreamerServer(gs, &serve.Server{Store: st, Tip: func(c context.Context) (int64, error) {
+		nodeTip := &serve.NodeTip{}
+		go nodeTip.Follow(ctx, poll, node.BlockCount)
+		maxLag := int64(envInt("YINDEX_MAX_LAG_BLOCKS", serve.DefaultMaxLag, 1, 1000000))
+		// Ready = Postgres answers and this pod has seen the node's height. A pod that never saw it
+		// refuses every request, so the others should get the traffic. "The index is behind" and "the
+		// node went away" are not part of it: all pods read one index and one node Service, so all would
+		// leave the Service together, and a wallet would get the gateway's bare error in place of the
+		// text that says why.
+		ready := func(c context.Context) error {
+			if _, answered := nodeTip.Get(); answered.IsZero() {
+				return errors.New("the node's height is not known yet")
+			}
+			return st.Ping(c)
+		}
+		walletrpc.RegisterCompactTxStreamerServer(gs, &serve.Server{Store: st, KnowsAddress: node.KnowsAddress, NodeTip: nodeTip.Get, MaxLag: maxLag, Tip: func(c context.Context) (int64, error) {
 			h, _, err := st.Tip(c)
 			return h, err
 		}})

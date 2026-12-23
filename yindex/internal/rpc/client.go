@@ -57,7 +57,8 @@ func (c *Client) Call(ctx context.Context, method string, out any, params ...any
 // Block is getblock <hash> 2: the transactions decoded, scriptPubKey.addresses present when the
 // node runs with -insightexplorer (the address index) or for any standard P2PKH/P2SH output, and,
 // on the post-quantum line, for a TX_PQPKH output as its plain PQ address (sqf…/sqs…, tqf…/tqs…,
-// rqf…/rqs…, D-Q-20, D-9).
+// rqf…/rqs…, D-Q-20, D-9). Bonsai and multisig outputs are read from their script instead
+// (addr.ScriptKey).
 type Block struct {
 	Hash              string `json:"hash"`
 	Height            int64  `json:"height"`
@@ -94,6 +95,15 @@ func (c *Client) BlockCount(ctx context.Context) (int64, error) {
 func (c *Client) BlockHash(ctx context.Context, h int64) (string, error) {
 	var s string
 	return s, c.Call(ctx, "getblockhash", &s, h)
+}
+
+// KnowsAddress asks the node whether an address is one of its network and version (validateaddress).
+func (c *Client) KnowsAddress(ctx context.Context, address string) (bool, error) {
+	var r struct {
+		IsValid bool `json:"isvalid"`
+	}
+	err := c.Call(ctx, "validateaddress", &r, address)
+	return r.IsValid, err
 }
 
 func (c *Client) Block(ctx context.Context, hash string) (*Block, error) {

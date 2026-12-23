@@ -39,6 +39,7 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ .Values.yindex.postgres.existingSecret }}, key: url } }
             {{- end }}
             - { name: YINDEX_GRPC_ADDR, value: ":9070" }
+            - { name: YINDEX_MAX_LAG_BLOCKS, value: {{ int .Values.yindex.maxLagBlocks | quote }} }
             - { name: YINDEX_HTTP_ADDR, value: ":9071" }
           ports:
             - { name: grpc, containerPort: 9070 }
@@ -87,6 +88,8 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ .Values.yindex.postgres.existingSecret }}, key: url } }
             {{- end }}
             - { name: YINDEX_HTTP_ADDR, value: ":9071" }
+            - { name: YINDEX_REREAD_DUTY_PERCENT, value: {{ int .Values.yindex.reread.dutyPercent | quote }} }
+            - { name: YINDEX_REREAD_FETCHES, value: {{ int .Values.yindex.reread.fetches | quote }} }
           ports: [{ name: http, containerPort: 9071 }]
           readinessProbe: { httpGet: { path: /live, port: http }, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /live, port: http }, periodSeconds: 30 }

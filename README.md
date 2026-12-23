@@ -83,7 +83,7 @@ The `ycashd` image is built from the workspace's `ycash6` tree as checked out, w
 (beta3) or 11 (beta4: the v2 coinbase price tag with a post-quantum payout key), and
 `lightwalletd-dd` built from the same `upgrade/vault` accepts it (`MinRPCVersion..KnownRPCVersion`:
 9..11 from beta4, 9..10 in beta3, exactly 9 before). The chart's arming Job accepts a node whose
-`rpcversion` is in `ycashd.rpcVersion..ycashd.rpcVersionMax`, by default 9..14, so no `--set` is
+`rpcversion` is in `ycashd.rpcVersion..ycashd.rpcVersionMax`, by default 9..15, so no `--set` is
 needed for these trees. For a lightwalletd-dd from before beta4 set `ycashd.rpcVersionMax=10`
 (before beta3, `9`; an `upgrade/vault` one from beta4, `11`); for an older line, both values to the
 number `make line` prints.
@@ -146,7 +146,57 @@ network, scheme and key hash). Since decision D-9 a post-quantum address is
 Base58Check(3-byte version ‖ keyHash), the version naming network, coin and scheme (`f` FN-DSA-512,
 `s` SLH-DSA-SHA2-128s); the pre-D-9 form (2-byte version ‖ scheme byte) is refused, a clean cut,
 and `yindex/internal/addr` checks every row of the node lines' shared vectors file. The old mainnet
-YED prefix `ye…` is refused, as the post-quantum node refuses it (D-Q-21). `lightwalletd-dd`'s own taddr methods
+YED prefix `ye…` is refused, as the post-quantum node refuses it (D-Q-21).
+
+**Bonsai and Falcon multisig addresses (beta7, node `rpcversion` 15).** `yindex` also takes the two plain-YEC
+forms `sqb…`/`tqb…`/`rqb…` (Bonsai, `20 <key hash> 53 c2`) and `sqk…`/`tqk…`/`rqk…` (multisig,
+`20 <policy hash> 52 c3`). Neither can hold YED; `ybb…`, `ybk…` and their test forms are refused. It never
+answers "no coins" for one it did not look up:
+- The index finds these outputs by their script, so they are kept even while the node is older than beta7 and
+  prints no address for them.
+- Before it answers, `yindex serve` asks its node with `validateaddress` whether the network has the form (Bonsai
+  needs a height). One answer per address version is kept for a minute, so a long list costs at most six calls. If
+  the node says no, the request fails with `InvalidArgument`; if it does not answer, with `Unavailable`.
+- **Upgrade all nodes first.** While beta6 and beta7 nodes stand behind one Service, the answer depends on which one
+  is asked: a beta6 node does not know the forms, and they are refused for up to a minute at a time. Bring every
+  node to beta7 before wallets use the two forms. The older address forms are not affected.
+- **First start after the upgrade:** the new column and its index hold the `blocks` table, so address questions wait
+  that long, once. Measured with 3.1 million rows (mainnet's size) on Postgres 17 in a container on a busy laptop:
+  1.5 to 3.9 seconds. It was not measured on RDS.
+- **Migration:** blocks an older `yindex` stored are read again in the background, lowest first
+  (`blocks.pqforms`). New blocks go first: the reading works for one second at a time, then rests in proportion to
+  the time that took, so an idle node serves more blocks and a busy one fewer (`yindex.reread.dutyPercent`, default
+  75, and `yindex.reread.fetches`, blocks asked at once, default 4). Progress: the metric
+  `yindex_reread_blocks_left` (0 = done) and a log line every 10,000 blocks. Until the last one is done the two forms
+  fail with `Unavailable`; every other address is answered throughout. Nothing is run by hand, and after a rollback
+  to an older image the blocks it wrote are read again the same way.
+
+**An index that is behind refuses.** While the index is more than `yindex.maxLagBlocks` (default 8) behind the node,
+every address question, of every address form, fails with `Unavailable` and a text that names both heights: a fresh
+database or a restored backup would otherwise answer 0, or show spent coins as unspent. Eight blocks are ten
+minutes; a new block (1 behind, for at most one 2-second poll), a reorganisation of up to 7 blocks and a slow poll
+stay below it. Keep it under 10: YEW reads the last 10 blocks of its history again at every sync, which finds what a
+slightly late index left out. When the node is away `yindex` goes on with the last height it saw, for 5 minutes
+after the node's last answer (a restart stays below; a chain without new blocks does not count, only a node that
+does not answer); then, and in a pod that never saw a height, it refuses everything. A `GetTaddressTxids` with
+an end past the node's height, however large, means "up to the newest block" and follows the same rule. YEW (web and
+mobile) stops the sync at this error, keeps the balance it had and shows the text; `yewd` reads its node and does not use `yindex`.
+Blocks mined in that time are missing from a history without an error. YEW reads the last 10 blocks again on
+every sync, so it misses history only if 11 or more blocks arrive while the node is silent; balances recover by
+themselves.
+
+`/ready` means: Postgres answers and this pod has seen the node's height. "Behind" and "the node went
+away" are not part of it. All pods read the one index and ask the one node Service, so all would leave the Service
+together (with one replica: the only one), and wallets would get the gateway's bare error in place of the text. Alert
+on the metrics instead, and on missing ones too: a pod whose node does not answer leaves `yindex_node_height` and `yindex_lag_blocks` out, so an alert on the lag alone stays silent.
+
+```
+yindex_lag_blocks > 8                              # for 5m: the index is behind (yindex.maxLagBlocks)
+yindex_tip_height unless yindex_node_height        # for 2m: this pod gets no node height; it refuses after 5 minutes
+absent(yindex_tip_height)                          # for 5m: no pod reads the index
+```
+
+`lightwalletd-dd`'s own taddr methods
 accept the same forms when it serves `--yellowback` (`frontend/service.go` `taddrOf`,
 `checkTaddress`), but the five address methods stay in `yindex.routes` so that address queries are
 answered from the index and never reach the node.
@@ -173,10 +223,10 @@ main repo dirs `../ycash6`, `../ycash-dd` and `../lightwalletd-dd` (override `YC
 `BRANCH=upgrade/quantum-vaults`, `LINE=vault` for `upgrade/vault`). `make line` checks that each
 tree's HEAD contains `BRANCH`, that the ycashd trees speak one rpcversion and that
 lightwalletd-dd accepts it (`RPC_VERSION=11` requires that number), and prints it. lightwalletd-dd
-accepts the node rpcversions `MinRPCVersion..KnownRPCVersion` (9..11 from beta4, 9..14 on
-`upgrade/pqready`), and the chart's arming Job refuses a node whose rpcversion is outside
-`ycashd.rpcVersion..ycashd.rpcVersionMax` (default 9..14: `upgrade/vault` trees speak 11 from beta4,
-10 in beta3, `upgrade/pqready` trees 14; for an older line set both to `make line`'s number). The node image needs
+accepts the node rpcversions `MinRPCVersion..KnownRPCVersion` (9..11 from beta4, 9..14 in
+beta6, 9..15 from beta7), and the chart's arming Job refuses a node whose rpcversion is outside
+`ycashd.rpcVersion..ycashd.rpcVersionMax` (default 9..15: `upgrade/vault` trees speak 11 from beta4,
+10 in beta3, `upgrade/pqready` trees 14, or 15 from beta7; for an older line set both to `make line`'s number). The node image needs
 `contrib/docker/ycashd/` (K0a) in the node tree; the first build is a full `zcutil/build.sh` and
 takes 1–2 h on a laptop (depends are cached in a Docker build-cache mount afterwards).
 
