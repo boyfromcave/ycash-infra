@@ -160,6 +160,9 @@ answers "no coins" for one it did not look up:
 - **Upgrade all nodes first.** While beta6 and beta7 nodes stand behind one Service, the answer depends on which one
   is asked: a beta6 node does not know the forms, and they are refused for up to a minute at a time. Bring every
   node to beta7 before wallets use the two forms. The older address forms are not affected.
+- **First start after the upgrade:** the new column and its index hold the `blocks` table, so address questions wait
+  that long, once. Measured with 3.1 million rows (mainnet's size) on Postgres 17 in a container on a busy laptop:
+  1.5 to 3.9 seconds. It was not measured on RDS.
 - **Migration:** blocks an older `yindex` stored are read again in the background, lowest first
   (`blocks.pqforms`). New blocks go first: the reading works for one second at a time, then rests in proportion to
   the time that took, so an idle node serves more blocks and a busy one fewer (`yindex.reread.dutyPercent`, default
@@ -175,10 +178,9 @@ minutes; a new block (1 behind, for at most one 2-second poll), a reorganisation
 stay below it. Keep it under 10: YEW reads the last 10 blocks of its history again at every sync, which finds what a
 slightly late index left out. When the node is away `yindex` goes on with the last height it saw, for 5 minutes
 after the node's last answer (a restart stays below; a chain without new blocks does not count, only a node that
-does not answer); then, and in a pod that never saw a height, it refuses everything. `GetTaddressTxids` is also
-refused when the requested end is more than `yindex.maxLagBlocks` above the index: a list that silently lacks the
-last blocks would make a wallet record them as read. YEW (web and mobile) stops the sync at this error, keeps the
-balance it had and shows the text; `yewd` reads its node and does not use `yindex`.
+does not answer); then, and in a pod that never saw a height, it refuses everything. A `GetTaddressTxids` with
+an end past the node's height, however large, means "up to the newest block" and follows the same rule. YEW (web and
+mobile) stops the sync at this error, keeps the balance it had and shows the text; `yewd` reads its node and does not use `yindex`.
 
 `/ready` means: Postgres answers and this pod has seen the node's height. "Behind" and "the node went
 away" are not part of it. All pods read the one index and ask the one node Service, so all would leave the Service

@@ -314,8 +314,8 @@ func TestKnownSingleFlight(t *testing.T) {
 	}
 }
 
-// TestTxidsPastTheIndex: a history asked up to a block more than MaxLag above the index is refused, not
-// answered without the blocks in between; the node's height as this pod saw it plays no part.
+// TestTxidsPastTheIndex: a history asked up to a block past the chain, however large the number, is
+// answered from an index that is up to date and refused from one that is far behind.
 func TestTxidsPastTheIndex(t *testing.T) {
 	url := os.Getenv("YINDEX_TEST_PG_URL")
 	if url == "" {
@@ -326,13 +326,13 @@ func TestTxidsPastTheIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	s := &Server{Store: st, Tip: at(1000), NodeTip: node(1000), MaxLag: DefaultMaxLag}
-	for end, want := range map[uint64]codes.Code{0: codes.OK, 900: codes.OK, 1000: codes.OK, 1008: codes.OK, 1009: codes.Unavailable, math.MaxUint64: codes.Unavailable} {
-		for _, start := range []uint64{1, 1005} {
+	for tip, want := range map[int64]codes.Code{1000: codes.OK, 992: codes.OK, 991: codes.Unavailable, 5: codes.Unavailable} {
+		s := &Server{Store: st, Tip: at(tip), NodeTip: node(1000), MaxLag: DefaultMaxLag}
+		for _, end := range []uint64{0, 1000, 1009, math.MaxInt32, math.MaxUint32, math.MaxUint64} {
 			err := s.GetTaddressTxids(&walletrpc.TransparentAddressBlockFilter{Address: old, Range: &walletrpc.BlockRange{
-				Start: &walletrpc.BlockID{Height: start}, End: &walletrpc.BlockID{Height: end}}}, &txStream{})
+				Start: &walletrpc.BlockID{Height: 1}, End: &walletrpc.BlockID{Height: end}}}, &txStream{})
 			if status.Code(err) != want {
-				t.Errorf("%d to %d with the index at 1000: %v, want %v", start, end, err, want)
+				t.Errorf("up to %d, index at %d, node at 1000: %v, want %v", end, tip, err, want)
 			}
 		}
 	}

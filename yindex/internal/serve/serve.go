@@ -243,17 +243,14 @@ func (s *Server) GetTaddressTxids(f *walletrpc.TransparentAddressBlockFilter, sr
 	if f.Range != nil && f.Range.End != nil {
 		end = height(f.Range.End.Height)
 	}
-	tip, err := s.Tip(srv.Context())
-	if err != nil {
-		return status.Errorf(codes.Internal, "%v", err)
-	}
+	// An end past the node's height, often a very large number, means "up to the newest block". So what
+	// counts is min(end, the node's height), and normalise has refused an index more than MaxLag below that.
 	if end == 0 {
+		tip, err := s.Tip(srv.Context())
+		if err != nil {
+			return status.Errorf(codes.Internal, "%v", err)
+		}
 		end = tip
-	}
-	// The client knows of blocks the index does not have. A list without them would look complete, and the
-	// wallet would not ask for those blocks again. Up to MaxLag it does (DefaultMaxLag).
-	if end-tip > s.MaxLag {
-		return status.Errorf(codes.Unavailable, "the address index is at block %d and cannot answer up to block %d, try again later", tip, end)
 	}
 	return s.Store.AddressTxs(srv.Context(), keys[0], start, end, func(r store.RawTx) error {
 		return srv.Send(&walletrpc.RawTransaction{Data: r.Raw, Height: uint64(r.Height)}) // #nosec G115 -- stored heights are block heights the ingester wrote from getblock, never negative
