@@ -26,9 +26,10 @@ type Server struct {
 	// KnowsAddress asks the node whether it knows a Bonsai or multisig address: whether the network has
 	// the form, and the node is new enough to index it. Without an answer such an address is refused.
 	KnowsAddress func(context.Context, string) (bool, error)
-	// NodeTip is the node's height as last seen, false if it was never seen. MaxLag is how many blocks
-	// the index may be behind it; further behind, or without a height, every address question is refused.
-	NodeTip func() (int64, bool)
+	// NodeTip is the node's last height and when the node said it, the zero time if it never did. MaxLag is
+	// how many blocks the index may be behind it; further behind, or without an answer of the node in the
+	// last maxNodeSilence, every address question is refused.
+	NodeTip func() (int64, time.Time)
 	MaxLag  int64
 
 	mu       sync.Mutex
@@ -42,15 +43,23 @@ type Server struct {
 // the index did not have yet is still found next time.
 const DefaultMaxLag = 8
 
+// maxNodeSilence is how long the node's last height counts without a new answer. It is asked every 2
+// seconds, so a restart stays below: on mainnet a stop of at most 2 minutes (the pod's grace period) and a
+// start of 45 seconds. After longer, the chain may have grown past what MaxLag allows and nobody here would know.
+const maxNodeSilence = 5 * time.Minute
+
 // fresh refuses when the index is too far behind the node to say what an address holds.
 func (s *Server) fresh(ctx context.Context) error {
 	var node int64
-	ok := false
+	var answered time.Time
 	if s.NodeTip != nil {
-		node, ok = s.NodeTip()
+		node, answered = s.NodeTip()
 	}
-	if !ok {
+	if answered.IsZero() {
 		return status.Error(codes.Unavailable, "the address index cannot answer: it has not reached its node yet")
+	}
+	if time.Since(answered) > maxNodeSilence {
+		return status.Errorf(codes.Unavailable, "the address index cannot answer: its node has not answered for %d minutes, try again later", int(maxNodeSilence.Minutes()))
 	}
 	tip, err := s.Tip(ctx)
 	if err != nil {
@@ -234,12 +243,17 @@ func (s *Server) GetTaddressTxids(f *walletrpc.TransparentAddressBlockFilter, sr
 	if f.Range != nil && f.Range.End != nil {
 		end = height(f.Range.End.Height)
 	}
+	tip, err := s.Tip(srv.Context())
+	if err != nil {
+		return status.Errorf(codes.Internal, "%v", err)
+	}
 	if end == 0 {
-		tip, err := s.Tip(srv.Context())
-		if err != nil {
-			return status.Errorf(codes.Internal, "%v", err)
-		}
 		end = tip
+	}
+	// The client knows of blocks the index does not have. A list without them would look complete, and the
+	// wallet would not ask for those blocks again. Up to MaxLag it does (DefaultMaxLag).
+	if end-tip > s.MaxLag {
+		return status.Errorf(codes.Unavailable, "the address index is at block %d and cannot answer up to block %d, try again later", tip, end)
 	}
 	return s.Store.AddressTxs(srv.Context(), keys[0], start, end, func(r store.RawTx) error {
 		return srv.Send(&walletrpc.RawTransaction{Data: r.Raw, Height: uint64(r.Height)}) // #nosec G115 -- stored heights are block heights the ingester wrote from getblock, never negative

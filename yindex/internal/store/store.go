@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/boyfromcave/ycash-infra/yindex/internal/addr"
@@ -39,9 +42,42 @@ func Open(ctx context.Context, url string) (*Store, error) {
 // index (SQLSTATE 23505), which restarted one of them once on every kind chain reset.
 const schemaLockKey = 0x79696e646578 // "yindex"
 
+// schema.sql may have to lock a table that is being read: a client that reads a long answer slowly keeps
+// its query, and so its lock, open. An ALTER TABLE that waits for it also makes every later query wait.
+// So it waits for schemaLockWait only, lets the others pass for schemaPause and tries again. All tries
+// together stay under the 90 seconds after which the liveness probe ends the container.
+var (
+	schemaLockWait = 3 * time.Second
+	schemaPause    = 2 * time.Second
+	schemaTries    = 10
+)
+
 func applySchema(ctx context.Context, db *pgxpool.Pool) error {
+	for try := 1; ; try++ {
+		err := trySchema(ctx, db)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "55P03" { // lock_not_available
+			return err
+		}
+		if try >= schemaTries {
+			return fmt.Errorf("a table stayed locked in %d tries: %w", try, err)
+		}
+		log.Printf("schema: a table is in use, trying again (%d of %d)", try, schemaTries)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(schemaPause):
+		}
+	}
+}
+
+func trySchema(ctx context.Context, db *pgxpool.Pool) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(schemaLockKey)); err != nil {
+			return err
+		}
+		// After the advisory lock: waiting for another yindex to finish is not a try.
+		if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", fmt.Sprintf("%dms", schemaLockWait.Milliseconds())); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, schema)

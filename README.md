@@ -157,6 +157,9 @@ answers "no coins" for one it did not look up:
 - Before it answers, `yindex serve` asks its node with `validateaddress` whether the network has the form (Bonsai
   needs a height). One answer per address version is kept for a minute, so a long list costs at most six calls. If
   the node says no, the request fails with `InvalidArgument`; if it does not answer, with `Unavailable`.
+- **Upgrade all nodes first.** While beta6 and beta7 nodes stand behind one Service, the answer depends on which one
+  is asked: a beta6 node does not know the forms, and they are refused for up to a minute at a time. Bring every
+  node to beta7 before wallets use the two forms. The older address forms are not affected.
 - **Migration:** blocks an older `yindex` stored are read again in the background, lowest first
   (`blocks.pqforms`). New blocks go first: the reading works for one second at a time, then rests in proportion to
   the time that took, so an idle node serves more blocks and a busy one fewer (`yindex.reread.dutyPercent`, default
@@ -170,13 +173,23 @@ every address question, of every address form, fails with `Unavailable` and a te
 database or a restored backup would otherwise answer 0, or show spent coins as unspent. Eight blocks are ten
 minutes; a new block (1 behind, for at most one 2-second poll), a reorganisation of up to 7 blocks and a slow poll
 stay below it. Keep it under 10: YEW reads the last 10 blocks of its history again at every sync, which finds what a
-slightly late index left out. When the node is away `yindex` goes on with the last height it saw; a pod that never
-saw one refuses everything. YEW (web and mobile) stops the sync at this error, keeps the balance it had and shows the
-text; `yewd` reads its node and does not use `yindex`.
+slightly late index left out. When the node is away `yindex` goes on with the last height it saw, for 5 minutes
+after the node's last answer (a restart stays below; a chain without new blocks does not count, only a node that
+does not answer); then, and in a pod that never saw a height, it refuses everything. `GetTaddressTxids` is also
+refused when the requested end is more than `yindex.maxLagBlocks` above the index: a list that silently lacks the
+last blocks would make a wallet record them as read. YEW (web and mobile) stops the sync at this error, keeps the
+balance it had and shows the text; `yewd` reads its node and does not use `yindex`.
 
-`/ready` means: Postgres answers and this pod has seen the node's height. "Behind" is not part of it. All pods read
-the one index, so all would leave the Service together (with one replica: the only one), and wallets would get the
-gateway's bare error in place of the text. Alert on `yindex_lag_blocks` instead.
+`/ready` means: Postgres answers and this pod has seen the node's height. "Behind" and "the node went
+away" are not part of it. All pods read the one index and ask the one node Service, so all would leave the Service
+together (with one replica: the only one), and wallets would get the gateway's bare error in place of the text. Alert
+on the metrics instead, and on missing ones too: a pod whose node does not answer leaves `yindex_node_height` and `yindex_lag_blocks` out, so an alert on the lag alone stays silent.
+
+```
+yindex_lag_blocks > 8                              # for 5m: the index is behind (yindex.maxLagBlocks)
+yindex_tip_height unless yindex_node_height        # for 2m: this pod gets no node height; it refuses after 5 minutes
+absent(yindex_tip_height)                          # for 5m: no pod reads the index
+```
 
 `lightwalletd-dd`'s own taddr methods
 accept the same forms when it serves `--yellowback` (`frontend/service.go` `taddrOf`,

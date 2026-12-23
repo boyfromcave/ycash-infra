@@ -114,11 +114,12 @@ func main() {
 		go nodeTip.Follow(ctx, poll, node.BlockCount)
 		maxLag := int64(envInt("YINDEX_MAX_LAG_BLOCKS", serve.DefaultMaxLag, 1, 1000000))
 		// Ready = Postgres answers and this pod has seen the node's height. A pod that never saw it
-		// refuses every request, so the others should get the traffic. "The index is behind" is not
-		// part of it: all pods read one index, so all would leave the Service together, and a wallet
-		// would get the gateway's bare error in place of the text that says why.
+		// refuses every request, so the others should get the traffic. "The index is behind" and "the
+		// node went away" are not part of it: all pods read one index and one node Service, so all would
+		// leave the Service together, and a wallet would get the gateway's bare error in place of the
+		// text that says why.
 		ready := func(c context.Context) error {
-			if _, ok := nodeTip.Get(); !ok {
+			if _, answered := nodeTip.Get(); answered.IsZero() {
 				return errors.New("the node's height is not known yet")
 			}
 			return st.Ping(c)

@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -153,7 +154,9 @@ func TestBeta7Lookups(t *testing.T) {
 func at(h int64) func(context.Context) (int64, error) {
 	return func(context.Context) (int64, error) { return h, nil }
 }
-func node(h int64) func() (int64, bool) { return func() (int64, bool) { return h, true } }
+func node(h int64) func() (int64, time.Time) {
+	return func() (int64, time.Time) { return h, time.Now() }
+}
 
 // TestLag: while the index is more than MaxLag behind the node, or the node's height was never seen,
 // every address question of every form is refused; a new block, a short reorganisation, a slow poll and
@@ -231,6 +234,22 @@ func TestLag(t *testing.T) {
 	nodeErr = errors.New("refused")
 	poll()
 	check("node away, its last height is near", codes.OK)
+	silent := func(d time.Duration) { nodeTip.answered = time.Now().Add(-d) }
+	silent(4 * time.Minute)
+	poll()
+	check("node away for 4 minutes, a restart", codes.OK)
+	silent(maxNodeSilence + time.Second)
+	poll()
+	check("node away for more than 5 minutes", codes.Unavailable)
+	nodeErr = nil
+	poll()
+	check("the node answers again, no new block", codes.OK)
+	silent(maxNodeSilence - time.Second)
+	poll()
+	silent(time.Since(nodeTip.answered) + maxNodeSilence - time.Second)
+	check("no new block for 10 minutes, the node answering", codes.OK)
+	nodeErr = errors.New("refused")
+	poll()
 	height, nodeErr = 1009, nil
 	poll()
 	check("9 behind", codes.Unavailable)
@@ -291,6 +310,30 @@ func TestKnownSingleFlight(t *testing.T) {
 		s.verdicts[version].until = time.Now().Add(-time.Second)
 		if _, err := s.known(context.Background(), version, rqb); err != fail || calls.Load() != 2 {
 			t.Errorf("after it ran out: %v, %d calls, want 2", err, calls.Load())
+		}
+	}
+}
+
+// TestTxidsPastTheIndex: a history asked up to a block more than MaxLag above the index is refused, not
+// answered without the blocks in between; the node's height as this pod saw it plays no part.
+func TestTxidsPastTheIndex(t *testing.T) {
+	url := os.Getenv("YINDEX_TEST_PG_URL")
+	if url == "" {
+		t.Skip("YINDEX_TEST_PG_URL not set")
+	}
+	st, err := store.Open(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := &Server{Store: st, Tip: at(1000), NodeTip: node(1000), MaxLag: DefaultMaxLag}
+	for end, want := range map[uint64]codes.Code{0: codes.OK, 900: codes.OK, 1000: codes.OK, 1008: codes.OK, 1009: codes.Unavailable, math.MaxUint64: codes.Unavailable} {
+		for _, start := range []uint64{1, 1005} {
+			err := s.GetTaddressTxids(&walletrpc.TransparentAddressBlockFilter{Address: old, Range: &walletrpc.BlockRange{
+				Start: &walletrpc.BlockID{Height: start}, End: &walletrpc.BlockID{Height: end}}}, &txStream{})
+			if status.Code(err) != want {
+				t.Errorf("%d to %d with the index at 1000: %v, want %v", start, end, err, want)
+			}
 		}
 	}
 }

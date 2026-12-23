@@ -8,8 +8,10 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/boyfromcave/ycash-infra/yindex/internal/rpc"
 )
@@ -397,5 +399,68 @@ func TestRescanReorg(t *testing.T) {
 		if got := dump(t, conn); got != fresh {
 			t.Fatalf("%d blocks done at the reorg:\n%s\nwant\n%s", done, got, fresh)
 		}
+	}
+}
+
+// TestSchemaLock: a migration that finds a table in use lets go of it between its tries, so other queries
+// go on; it succeeds once the table is free and gives up after the last try.
+func TestSchemaLock(t *testing.T) {
+	conn := freshDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	wait, pause, tries := schemaLockWait, schemaPause, schemaTries
+	defer func() { schemaLockWait, schemaPause, schemaTries = wait, pause, tries }()
+	schemaLockWait, schemaPause, schemaTries = 100*time.Millisecond, 50*time.Millisecond, 3
+	if _, err := conn.Exec(ctx, `CREATE TABLE blocks (height BIGINT PRIMARY KEY, hash TEXT NOT NULL, time BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	url := conn.Config().ConnString()
+	reader, err := conn.Begin(ctx) // a slow client's query
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.Exec(ctx, `SELECT * FROM blocks`); err != nil {
+		t.Fatal(err)
+	}
+	var pg *pgconn.PgError
+	if s, err := Open(ctx, url); err == nil {
+		s.Close()
+		t.Fatal("the migration did not wait for the reader")
+	} else if !errors.As(err, &pg) || pg.Code != "55P03" {
+		t.Fatalf("after the last try: %v, want lock_not_available", err)
+	}
+
+	schemaTries = 100
+	opened := make(chan error, 1)
+	go func() {
+		s, err := Open(ctx, url)
+		if err == nil {
+			s.Close()
+		}
+		opened <- err
+	}()
+	other, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(context.Background())
+	for until := time.Now().Add(time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+		c, done := context.WithTimeout(ctx, 2*time.Second)
+		_, err := other.Exec(c, `SELECT * FROM blocks`)
+		done()
+		if err != nil {
+			t.Fatalf("another query during the migration: %v", err)
+		}
+	}
+	select {
+	case err := <-opened:
+		t.Fatalf("the migration ended while the table was in use: %v", err)
+	default:
+	}
+	if err := reader.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-opened; err != nil {
+		t.Fatalf("after the reader left: %v", err)
 	}
 }
