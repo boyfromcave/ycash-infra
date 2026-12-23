@@ -130,8 +130,13 @@ OP_TIMEOUT_SECONDS = float(os.environ.get("OP_TIMEOUT_SECONDS", "300"))
 # A held-back coin set whose operation's outcome was unknown is unlocked once the operation is final, the
 # node no longer knows it, or after this long.
 PENDING_UNLOCK_SECONDS = 1800
-# a post-quantum coin (sq…/tq…/rq… then f or s): ANY_TADDR never spends one, so it is not counted
-PQ_COIN_RE = re.compile(r"^[str]q[fs]")
+# a post-quantum coin (sq…/tq…/rq… then f, s, b for Bonsai or k for multisig): ANY_TADDR never spends one,
+# so it is not counted
+PQ_COIN_RE = re.compile(r"^[str]q[fsbk]")
+# The address kinds of beta7 nodes that can be paid only once the node says so: classify's kind -> its entry in
+# getblockchaininfo.pqfeatures and the name a visitor reads.
+PQ_FEATURES = {"Bonsai": ("bonsai", "Bonsai addresses (tqb…)"),
+               "multisig": ("multisig", "multisig addresses (tqk…)")}
 
 
 def param_path(requested):
@@ -651,12 +656,21 @@ ADDR_RE = re.compile(r"[0-9A-Za-z]{26,128}")
 
 def classify(addr):
     """'transparent', 'post-quantum' (a TX_PQPKH address, FN-DSA-512 tqf… or SLH-DSA tqs…: validateaddress
-    reports its pqscheme) or 'sapling' as the node judges the address on its own network; else ValueError."""
+    reports its pqscheme), 'Bonsai' (tqb…, pqscheme 3), 'multisig' (tqk…: validateaddress reports pqmultisig
+    and no pqscheme) or 'sapling' as the node judges the address on its own network; else ValueError. A
+    scheme this faucet does not know is not paid."""
     if not ADDR_RE.fullmatch(addr):
         raise ValueError("that is not an address")
     v = rpc("validateaddress", addr)
     if v.get("isvalid"):
-        return "post-quantum" if "pqscheme" in v else "transparent"
+        if "pqmultisig" in v:
+            return "multisig"
+        if "pqscheme" not in v:
+            return "transparent"
+        kind = {1: "post-quantum", 2: "post-quantum", 3: "Bonsai"}.get(v["pqscheme"])
+        if kind is None:
+            raise ValueError("this faucet does not know that kind of post-quantum address")
+        return kind
     z = rpc("z_validateaddress", addr)
     if z.get("isvalid") and z.get("address_type", z.get("type")) == "sapling":
         return "sapling"
@@ -822,6 +836,22 @@ def pay_transparent(addr, kind, zat):
     finally:
         if hold and not keep_locked:
             _unlock(hold, "from a payment")
+
+
+def check_feature(kind, info):
+    """Before anything is paid: a Bonsai or multisig address needs the node's word (getblockchaininfo.pqfeatures,
+    nextblock) that its coins can be used in the next block, else the plain-language refusal, which names the
+    height. No object (a node before beta7) or no entry (a network without the feature) = not available."""
+    if kind not in PQ_FEATURES:
+        return
+    key, name = PQ_FEATURES[kind]
+    feature = (info.get("pqfeatures") or {}).get(key)
+    if not feature:
+        raise Refused(f"This faucet cannot pay {name}: they are not available on this test network. "
+                      "Please paste another address from your wallet instead.")
+    if feature.get("nextblock") is not True:
+        raise Refused(f"This faucet cannot pay {name} yet: this test network uses them from block "
+                      f"{feature.get('useheight')}. Please come back then, or paste another address from your wallet.")
 
 
 def check_payable(kind):
@@ -1083,8 +1113,9 @@ class H(http.server.BaseHTTPRequestHandler):
             if wait > 0:
                 _counters["limited"] += 1
                 return self._send(429, f"retry in {wait:.0f} s", extra=[("Retry-After", str(int(wait) + 1))])
-            check_chain()
+            chain = check_chain()
             kind = classify(addr)
+            check_feature(kind, chain)
             check_payable(kind)
             _last_act = time.time()
             _counters["acts"] += 1

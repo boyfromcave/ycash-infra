@@ -18,7 +18,7 @@ testnet. It never holds the wallet's secret words itself; the testnet node that 
 | Routes | page, `/send`, `/fund`, `/fund_t`, `/address`, `/mine`, `/reorg`, `/info`, `/params/`, `/metrics` | page, `/info`, `/challenge`, `/send`, `/metrics` (inside the cluster only), `/params/` only with `PARAMS_ENABLED=1` |
 | Amount | chosen by the caller (up to 1,000 YEC) | fixed (`AMOUNT_ZAT`, 1 YEC by default) |
 | Limits | one action per `RATE_SECONDS` | per client IP (`PER_IP_LIMIT` per `PER_IP_WINDOW`; IPv6 per /64, from the gateway's `X-Forwarded-For` entry, `TRUSTED_PROXY_HOPS`), per recipient (`PER_ADDR_*`), `DAILY_CAP_ZAT` in any 24 h, one payment at a time and `RATE_SECONDS` apart, an optional proof-of-work challenge (`POW_BITS` leading zero bits of SHA-256, solved by the page) |
-| Pays to | a regtest transparent or Sapling address | a transparent, post-quantum (Falcon `tqf…` / SLH-DSA `tqs…`, a `TX_PQPKH` output) or Sapling address of the network, by `z_sendmany` from the Sapling address: `AllowRevealedRecipients` for a transparent or post-quantum recipient, `FullPrivacy` for a Sapling one |
+| Pays to | a regtest transparent or Sapling address | a transparent, post-quantum (Falcon `tqf…` / SLH-DSA `tqs…`, a `TX_PQPKH` output) or Sapling address of the network, or a Bonsai (`tqb…`) or multisig (`tqk…`) one once the node says it can be used (below), by `z_sendmany` from the Sapling address: `AllowRevealedRecipients` for a transparent or post-quantum recipient, `FullPrivacy` for a Sapling one |
 | Safety | regtest only | pays nothing unless the node's `getblockchaininfo.chain` is `test` and its `testnetprofile` is `FAUCET_PROFILE`; the node validates every address (`validateaddress`, `z_validateaddress`); node errors stay in the log |
 
 **The sweep (testnet mode, `SWEEP_FROM`).** On the x402 host the paid API's `payTo` is a
@@ -91,6 +91,13 @@ or sweep sent just before it cannot be mined across it. Once closed:
 To top the faucet up from then on, send to a transparent address of its wallet (`payTo`), or Sapling
 to Sapling into its Sapling address: a transparent or post-quantum wallet can no longer fund a
 Sapling address.
+
+**Bonsai and multisig addresses (testnet mode).** The faucet asks the node at every payment
+(`getblockchaininfo.pqfeatures.bonsai` / `.multisig`) and pays a `tqb…` or `tqk…` address only when
+`nextblock` is true. Before that the request gets HTTP 409 with a plain-language reason that names the
+height (`useheight`); without the entry, or on a node before beta7, which has no `pqfeatures`, the kind
+counts as not available. The visitor's limits are not used up, and
+`faucet_requests_total{kind="refused"}` counts it. No height is written here.
 
 The testnet mode pays testnet YEC only, never YED (users mint YED themselves). Its limits live in
 memory, so the chart runs one replica; a restart forgets the per-IP and per-address windows, which the

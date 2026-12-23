@@ -30,15 +30,23 @@ ZADDR = "ytestsapling1" + "q" * 60
 SOURCE = "ytestsapling1" + "s" * 60
 PQ_FALCON = "tqf" + "F" * 50          # FN-DSA-512 (pqscheme 2)
 PQ_SLH = "tqs" + "S" * 50             # SLH-DSA-SHA2-128s (pqscheme 1)
+PQ_BONSAI = "tqb2eb2mebpRryh4DUDv4vNjJzKye9rw8xmDsh6htRk8uvvjg4aA5"    # Bonsai (pqscheme 3), pq_bonsai_vectors.json
+PQ_MULTISIG = "tqk2kSokeTEBywSiFDpUfTxnfytLtSvWGaTQNpX61Cu76GxUd5tpr"  # pq_multisig_static.json
 
 
-def validate(addr):
+def validate(addr, beta7=True):
     """validateaddress as the post-quantum node line answers it: a PQ address is a valid transparent one
-    that also reports its pqscheme."""
+    that also reports its pqscheme, a multisig one (beta7) reports pqmultisig instead."""
     if addr.startswith("tqf"):
         return {"isvalid": True, "pqscheme": 2, "pqschemename": "FN-DSA-512"}
     if addr.startswith("tqs"):
         return {"isvalid": True, "pqscheme": 1, "pqschemename": "SLH-DSA-SHA2-128s"}
+    if addr.startswith("tqb") and beta7:
+        return {"isvalid": True, "pqscheme": 3, "pqschemename": "Bonsai"}
+    if addr.startswith("tqk") and beta7:
+        return {"isvalid": True, "isscript": False, "pqmultisig": {"policyhash": "00" * 32, "k": None, "n": None}}
+    if addr.startswith("tqz"):       # a scheme of a later node
+        return {"isvalid": True, "pqscheme": 4, "pqschemename": "?"}
     return {"isvalid": addr.startswith("sm")}
 
 
@@ -50,6 +58,8 @@ class Node:
         self.profile = "fast"
         self.no_deposit = None             # getblockchaininfo.saplingNoDeposit, when the network has the height
         self.no_deposit_field = "saplingNoDeposit"   # a node up to 6.25.0-beta6: saplingWithdrawOnly
+        self.beta7 = True                  # validateaddress knows Bonsai and multisig addresses
+        self.pqfeatures = None             # getblockchaininfo.pqfeatures; None: a node before beta7
         self.balances = {}                 # z_getbalance per address (default 50 YEC)
         self.blocks = 600000               # getblockchaininfo.blocks
         self.any_taddr_op = ("success", None)   # z_sendmany ANY_TADDR's operation: status, error message
@@ -72,10 +82,11 @@ class Node:
                     "getrawmempool": [],
                     "getblockchaininfo": dict({"chain": node.chain, "testnetprofile": node.profile},
                                               blocks=node.blocks,
-                                              **({node.no_deposit_field: node.no_deposit} if node.no_deposit else {})),
+                                              **({node.no_deposit_field: node.no_deposit} if node.no_deposit else {}),
+                                              **({"pqfeatures": node.pqfeatures} if node.pqfeatures is not None else {})),
                     "z_listaddresses": [SOURCE],
                     "z_getbalance": node.balances.get(p[0], 50.0) if m == "z_getbalance" else None,
-                    "validateaddress": validate(str(p[0])) if p else None,
+                    "validateaddress": validate(str(p[0]), node.beta7) if p else None,
                     "z_validateaddress": {"isvalid": str(p[0]).startswith("ytestsapling1"), "address_type": "sapling"} if p else None,
                     "z_sendmany": ("opid-t" if p and p[0] == "ANY_TADDR" else "opid-1") if m == "z_sendmany" else None,
                     "z_getoperationstatus": node.opstatus(p[0][0]) if m == "z_getoperationstatus" else None,
@@ -402,6 +413,57 @@ class Testnet(unittest.TestCase):
             # a TX_PQPKH output is transparent: revealed, as for a t-address
             self.assertEqual((src, outs, policy), (SOURCE, [{"address": addr, "amount": "1.00000000"}], "AllowRevealedRecipients"))
 
+    @staticmethod
+    def features(nextblock, *names):
+        return dict({"peerminimum": 270400}, **{n: {"height": 510400, "useheight": 540000, "nextblock": nextblock} for n in names})
+
+    NEW_KINDS = ((PQ_BONSAI, "Bonsai", "bonsai"), (PQ_MULTISIG, "multisig", "multisig"))
+
+    def test_bonsai_and_multisig_paid_from_the_height_on_and_refused_before_it(self):
+        f = self.start()
+        for i, (addr, kind, key) in enumerate(self.NEW_KINDS):
+            other = "multisig" if key == "bonsai" else "bonsai"
+            sent = len(self.node.sends())
+            # not yet, though the other feature is in use: refused, the height named
+            self.node.pqfeatures = dict(self.features(False, key), **{other: self.features(True, other)[other]})
+            code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{40 + i}")
+            self.assertEqual(code, 409, body)
+            self.assertIn("block 540000", body)
+            self.assertIn(addr[:3] + "…", body)
+            self.assertEqual(len(self.node.sends()), sent)
+            # in use from the next block on: the same visitor and address are paid (the refusal cost no limit)
+            self.node.pqfeatures = self.features(True, key)
+            code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{40 + i}")
+            self.assertEqual(code, 200, body)
+            self.assertEqual(json.loads(body)["kind"], kind)
+            src, outs, _minconf, _fee, policy = self.node.sends()[sent]
+            self.assertEqual((src, outs, policy), (SOURCE, [{"address": addr, "amount": "1.00000000"}], "AllowRevealedRecipients"))
+        self.assertIn('faucet_requests_total{kind="refused"} 2', f.get("/metrics")[1])
+
+    def test_bonsai_and_multisig_not_available_without_the_object_or_the_entry(self):
+        f = self.start()
+        for i, (addr, _kind, key) in enumerate(self.NEW_KINDS):
+            other = "multisig" if key == "bonsai" else "bonsai"
+            for features in (None, {}, self.features(True, other)):
+                self.node.pqfeatures = features
+                code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{50 + i}")
+                self.assertEqual(code, 409, (features, body))
+                self.assertIn("not available", body)
+        self.assertEqual(self.node.sends(), [])
+
+    def test_a_beta6_node_pays_the_old_kinds_and_does_not_know_the_new_addresses(self):
+        self.node.beta7 = False
+        f = self.start()
+        for i, (addr, _kind, _key) in enumerate(self.NEW_KINDS):
+            self.assertEqual(f.get(f"/send?addr={addr}", xff=f"203.0.113.{60 + i}")[0], 400)
+        self.assertEqual(f.get(f"/send?addr={PQ_FALCON}", xff="203.0.113.60")[0], 200)
+        self.assertEqual(len(self.node.sends()), 1)
+
+    def test_an_unknown_scheme_is_not_paid(self):
+        f = self.start()
+        self.assertEqual(f.get("/send?addr=tqz" + "Z" * 50, xff="203.0.113.65")[0], 400)
+        self.assertEqual(self.node.sends(), [])
+
     def test_daily_cap(self):
         f = self.start(DAILY_CAP_ZAT=200000000)
         for i in range(2):
@@ -695,6 +757,25 @@ class NoDeposit(unittest.TestCase):
         self.assertEqual(self.calls("z_mergetoaddress"), [])
         self.assertEqual(self.calls("z_shieldcoinbase"), [])
         self.assertIn("faucet_sapling_no_deposit 1", f.get("/metrics")[1])
+
+    def test_bonsai_and_multisig_after_the_height_from_transparent_coins_never_from_such_a_coin(self):
+        self.node.utxos = [utxo(1, 300000000), utxo(2, 300000000), utxo(3, 900000000, address=PQ_BONSAI),
+                           utxo(4, 900000000, address=PQ_MULTISIG)]
+        use = {"height": 510400, "useheight": 540000}
+        self.node.pqfeatures = {k: dict(use, nextblock=False) for k in ("bonsai", "multisig")}
+        f = self.start()
+        for i, addr in enumerate((PQ_BONSAI, PQ_MULTISIG)):
+            code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{65 + i}")
+            self.assertEqual(code, 409, body)
+            self.assertIn("540000", body)
+        self.assertEqual(self.node.sends(), [])
+        self.node.pqfeatures = {k: dict(use, nextblock=True) for k in ("bonsai", "multisig")}
+        for i, addr in enumerate((PQ_BONSAI, PQ_MULTISIG)):
+            code, body = f.get(f"/send?addr={addr}", xff=f"203.0.113.{65 + i}")
+            self.assertEqual(code, 200, body)
+            self.assertEqual(self.node.sends()[i][0], "ANY_TADDR")
+        held = [c["txid"] for unlock, coins in self.calls("lockunspent") if not unlock for c in coins]
+        self.assertEqual(set(held), {f"{2:064x}"})     # one ECC coin pays; a Bonsai or multisig coin is neither taken nor held
 
     def test_change_on_a_fresh_address_is_spent_again_and_others_are_held_back(self):
         # after a first payment the wallet's change sits on a fresh address, not on payTo
