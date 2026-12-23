@@ -83,7 +83,20 @@ func (s *Server) known(ctx context.Context, version [3]byte, a string) (bool, er
 	if s.KnowsAddress == nil {
 		return false, nil
 	}
+	v := s.verdict(ctx, version, a)
+	select {
+	case <-v.done:
+		return v.known, v.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// verdict returns the version's verdict, answered or still on its way, and asks the node for a new one
+// when there is none or it has run out.
+func (s *Server) verdict(ctx context.Context, version [3]byte, a string) *verdict {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	v := s.verdicts[version]
 	if v != nil {
 		select {
@@ -112,13 +125,7 @@ func (s *Server) known(ctx context.Context, version [3]byte, a string) (bool, er
 			close(v.done)
 		}(context.WithoutCancel(ctx))
 	}
-	s.mu.Unlock()
-	select {
-	case <-v.done:
-		return v.known, v.err
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
+	return v
 }
 
 // normalise returns the index keys of the addresses a request names, and for each key that is not
