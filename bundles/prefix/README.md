@@ -156,7 +156,7 @@ end with a stand-in `docker` and a stand-in Zebra whose height climbs as it sync
 
 ## CI
 
-`.github/workflows/testnet-prefix.yml`: the tests and a smoke harvest (0..4,799) on every push and
+`.github/workflows/testnet-prefix.yml`: the tests and a smoke harvest (0..4,799) on every
 pull request that touches this directory; the full range on a manual run (`last_height`), and the
 release `testnet-prefix-v1` when that manual run sets `publish` (from `upgrade/vault`, full range
 only, refused if the release exists). Each run's job summary lists `SHA256SUMS`, the file sizes

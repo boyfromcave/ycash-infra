@@ -9,12 +9,12 @@
 # small JSON file per run.
 #
 # Triggers:
-#   workflow_run       after a successful `testnet-prefix` run of this repository (push, schedule or
-#                      dispatch; never a pull_request run): imports that run's `testnet-prefix`
+#   workflow_run       after a successful `testnet-prefix` run of this repository (a dispatch;
+#                      never a pull_request run): imports that run's `testnet-prefix`
 #                      artifact with the default node commits below.
 #   workflow_dispatch  prefix_run_id (a successful testnet-prefix run of this repository) and,
 #                      optionally, the node commits.
-#   push / pull_request on this workflow or bundles/prefix/import/: the unit job only (frame.py tests,
+#   pull_request on this workflow or bundles/prefix/import/: the unit job only (frame.py tests,
 #                      import.sh against the stand-in node), no node and no prefix.
 #
 # Security: workflow_run runs with this repository's default-branch workflow and token, so the
@@ -45,11 +45,6 @@ on:
         description: 'ycash-dd commit (its yellowback-tests node-bin artifact is used)'
         type: string
         default: 'c0130e4fbbecae75f325c68c3d331801f46a0f11'
-  push:
-    branches: [upgrade/vault]
-    paths:
-      - .github/workflows/testnet-prefix-import.yml
-      - bundles/prefix/import/**
   pull_request:
     paths:
       - .github/workflows/testnet-prefix-import.yml

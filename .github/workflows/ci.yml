@@ -5,7 +5,7 @@ name: ci
 on:
   push:
     branches: [upgrade/pqready]
-    paths-ignore: &docs ['**.md', 'docs/**']
+    paths-ignore: &docs ['**.md', 'docs/**', 'contrib/semgrep/findings/**']
   pull_request:
     paths-ignore: *docs
 
