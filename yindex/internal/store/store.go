@@ -7,10 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/boyfromcave/ycash-infra/yindex/internal/addr"
 	"github.com/boyfromcave/ycash-infra/yindex/internal/rpc"
 	"github.com/boyfromcave/ycash-infra/yindex/internal/txparse"
 )
@@ -38,9 +42,42 @@ func Open(ctx context.Context, url string) (*Store, error) {
 // index (SQLSTATE 23505), which restarted one of them once on every kind chain reset.
 const schemaLockKey = 0x79696e646578 // "yindex"
 
+// schema.sql may have to lock a table that is being read: a client that reads a long answer slowly keeps
+// its query, and so its lock, open. An ALTER TABLE that waits for it also makes every later query wait.
+// So it waits for schemaLockWait only, lets the others pass for schemaPause and tries again. All tries
+// together stay under the 90 seconds after which the liveness probe ends the container.
+var (
+	schemaLockWait = 3 * time.Second
+	schemaPause    = 2 * time.Second
+	schemaTries    = 10
+)
+
 func applySchema(ctx context.Context, db *pgxpool.Pool) error {
+	for try := 1; ; try++ {
+		err := trySchema(ctx, db)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "55P03" { // lock_not_available
+			return err
+		}
+		if try >= schemaTries {
+			return fmt.Errorf("a table stayed locked in %d tries: %w", try, err)
+		}
+		log.Printf("schema: a table is in use, trying again (%d of %d)", try, schemaTries)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(schemaPause):
+		}
+	}
+}
+
+func trySchema(ctx context.Context, db *pgxpool.Pool) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(schemaLockKey)); err != nil {
+			return err
+		}
+		// After the advisory lock: waiting for another yindex to finish is not a try.
+		if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", fmt.Sprintf("%dms", schemaLockWait.Milliseconds())); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, schema)
@@ -72,15 +109,95 @@ func (s *Store) HashAt(ctx context.Context, h int64) (string, error) {
 	return hash, err
 }
 
-// Apply writes one block in one transaction: outputs created, inputs spent, address_txs, txs.
+// Apply writes one block in one transaction: outputs created, inputs spent, address_txs, txs. While a
+// lower block still waits for Rescan the new one is left waiting too: it may spend a coin that only
+// the rescan will add. So the blocks with pqforms are always the lowest ones.
 func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		return write(ctx, tx, b, nil, `INSERT INTO blocks(height,hash,time,pqforms)
+			VALUES($1,$2,$3,NOT EXISTS (SELECT 1 FROM blocks WHERE NOT pqforms))`, b.Height, b.Hash, b.Time)
+	})
+}
+
+// NextRescan returns the lowest block that was not read for Bonsai and multisig outputs, or -1.
+func (s *Store) NextRescan(ctx context.Context) (int64, error) {
+	var h int64
+	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT height FROM blocks WHERE NOT pqforms ORDER BY height LIMIT 1),-1)`).Scan(&h)
+	return h, err
+}
+
+// outpoint names an output: the txid's bytes as the index stores them, and the output's number.
+type outpoint struct {
+	txid string
+	vout int32
+}
+
+// ErrNotStored: the index holds another block, or none, at the height (a reorg).
+var ErrNotStored = errors.New("not the stored block")
+
+// Rescan reads blocks the index already has once more, for their Bonsai and multisig outputs and the
+// spends of those; what is stored already stays as it is. The blocks are consecutive and begin with the
+// one NextRescan named. All of them are written, with their flags, or none.
+func (s *Store) Rescan(ctx context.Context, blocks []*rpc.Block) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Of everything the blocks spend, only coins of the two forms matter: those the index has by now,
+		// and those the blocks themselves add (write does that).
+		only := map[outpoint]bool{}
+		var txids [][]byte
+		for _, b := range blocks {
+			for _, t := range b.Tx {
+				for _, in := range t.Vin {
+					if in.Coinbase == "" {
+						prev, err := txidBytes(in.Txid)
+						if err != nil {
+							return err
+						}
+						txids = append(txids, prev)
+					}
+				}
+			}
+		}
+		rows, err := tx.Query(ctx, `SELECT txid, vout FROM outputs WHERE txid = ANY($1) AND address LIKE '%:%'`, txids)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var txid []byte
+			var vout int32
+			if err := rows.Scan(&txid, &vout); err != nil {
+				rows.Close()
+				return err
+			}
+			only[outpoint{string(txid), vout}] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, b := range blocks {
+			if err := write(ctx, tx, b, only, `UPDATE blocks SET pqforms=true WHERE height=$1 AND hash=$2`, b.Height, b.Hash); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// PQFormsIndexed says whether every indexed block was read for Bonsai and multisig outputs.
+func (s *Store) PQFormsIndexed(ctx context.Context) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM blocks) AND NOT EXISTS (SELECT 1 FROM blocks WHERE NOT pqforms)`).Scan(&ok)
+	return ok, err
+}
+
+// write stores a block's transactions after running blockSQL, which must change exactly one row of
+// blocks, all in the caller's transaction. Every statement leaves an existing row as it is, so it can
+// run on a stored block again. With only (Rescan) it leaves out every output that is not Bonsai or
+// multisig, adds the ones that are to only, and leaves out every input that spends none of only.
+func write(ctx context.Context, tx pgx.Tx, b *rpc.Block, only map[outpoint]bool, blockSQL string, blockArgs ...any) error {
+	if tag, err := tx.Exec(ctx, blockSQL, blockArgs...); err != nil {
 		return err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `INSERT INTO blocks(height,hash,time) VALUES($1,$2,$3)`, b.Height, b.Hash, b.Time); err != nil {
-		return err
+	} else if tag.RowsAffected() != 1 {
+		return fmt.Errorf("block %d %s: %w", b.Height, b.Hash, ErrNotStored)
 	}
 	for _, t := range b.Tx {
 		txid, err := txidBytes(t.Txid)
@@ -99,17 +216,26 @@ func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
 		}
 		touched := map[string]struct{}{}
 		for _, o := range t.Vout {
-			if len(o.ScriptPubKey.Addresses) != 1 {
-				continue // not a single-address standard output (OP_RETURN, bare multisig, the carrier payload)
-			}
-			a := o.ScriptPubKey.Addresses[0]
 			script, _ := hex.DecodeString(o.ScriptPubKey.Hex)
+			a, ok := addr.ScriptKey(script) // Bonsai and multisig, whatever the node prints for them
+			if ok && only != nil {
+				only[outpoint{string(txid), o.N}] = true
+			}
+			if !ok {
+				if only != nil {
+					continue
+				}
+				if len(o.ScriptPubKey.Addresses) != 1 {
+					continue // not a single-address standard output (OP_RETURN, bare multisig, the carrier payload)
+				}
+				a = o.ScriptPubKey.Addresses[0]
+			}
 			val := o.ValueZat
 			if val == 0 {
 				val = o.ValueSat
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO outputs(address,txid,vout,script,value_zat,height,coinbase) VALUES($1,$2,$3,$4,$5,$6,$7)
-				ON CONFLICT (txid,vout) DO NOTHING`, a, txid, o.N, script, val, b.Height, coinbase); err != nil {
+				ON CONFLICT (txid,vout) DO UPDATE SET address=EXCLUDED.address WHERE outputs.address <> EXCLUDED.address`, a, txid, o.N, script, val, b.Height, coinbase); err != nil {
 				return err
 			}
 			touched[a] = struct{}{}
@@ -122,9 +248,15 @@ func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
 			if err != nil {
 				return err
 			}
+			if only != nil && !only[outpoint{string(prev), in.Vout}] {
+				continue
+			}
 			var a string
-			err = tx.QueryRow(ctx, `UPDATE outputs SET spent_txid=$1, spent_height=$2 WHERE txid=$3 AND vout=$4 RETURNING address`,
+			err = tx.QueryRow(ctx, `UPDATE outputs SET spent_txid=$1, spent_height=$2 WHERE txid=$3 AND vout=$4 AND spent_height IS DISTINCT FROM $2 RETURNING address`,
 				txid, b.Height, prev, in.Vout).Scan(&a)
+			if errors.Is(err, pgx.ErrNoRows) { // not indexed, or marked spent here already (Rescan)
+				err = tx.QueryRow(ctx, `SELECT address FROM outputs WHERE txid=$1 AND vout=$2`, prev, in.Vout).Scan(&a)
+			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				continue // spends a shielded-only or pre-index output
 			}
@@ -145,7 +277,7 @@ func (s *Store) Apply(ctx context.Context, b *rpc.Block) error {
 			}
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // Rewind drops everything above height h (a reorg): blocks, outputs created, txs, and the
