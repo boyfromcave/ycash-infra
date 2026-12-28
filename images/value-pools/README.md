@@ -179,7 +179,7 @@ reorganisation while stopped, another chain, a node that is away); the series an
 their limits; and the whole service over HTTP against a stub JSON-RPC node (the credential, the
 allowed methods, the page's headers, that the page loads nothing external, the per-client limit).
 
-Published by `.github/workflows/value-pools-image.yml` (started by hand, from `upgrade/vault`) as
+Published by `.github/workflows/value-pools-image.yml` (started by hand, from `upgrade/pqready` or `upgrade/vault`) as
 `ghcr.io/<owner>/ycash-value-pools:<sha12>` with build provenance; an explorer host's
 `explorer.pools.image` takes it by digest (`infra/testnet-seeds/README.md`, "The explorer": "Value
 pools").
