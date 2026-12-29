@@ -168,6 +168,11 @@ case "$*" in
   *security-credentials/) echo seed-role ;;
   *security-credentials/seed-role*) echo '{"AccessKeyId":"AKFAKE","SecretAccessKey":"SKFAKE","Token":"STFAKE"}' ;;
   *placement/region*) echo xx-test-1 ;;
+  # a mainnet state bundle (seedctl snapshot_restore): the files of FAKE_SNAP_DIR
+  *https://snapshots.example.org/*)
+    prev=""; out=""; for a in "$@"; do case "$prev" in -o) out=$a ;; esac; prev=$a; url=$a; done
+    [ -n "${FAKE_SNAP_DIR:-}" ] && [ -e "$FAKE_SNAP_DIR/${url##*/}" ] && [ -n "$out" ] || exit 22
+    cp "$FAKE_SNAP_DIR/${url##*/}" "$out" ;;
   *AmazonSSM.GetParameter*) cat > "$LOG.ssmin"; echo '{"Parameter":{"Name":"/ycash/test/ghcr","Value":"ghp_faketoken"}}' ;;
   *127.0.0.1:3334/status*) echo '{"nodeUp":true,"height":510432,"templateAgeSeconds":0,"miners":2,"connections":2,"accepted":1,"rejected":0,"lastSubmitVerdict":"accepted","payout":"smFo5fMXqQU2CTMv97yXCu4kbcKbaooMRLb","equihash":"192,7","shares":9,"stale":4,"highHash":3,"shareRatio":32,"uptimeSeconds":60,"minersByKind":{"p2pkh":1,"p2sh":0,"pq":0,"sapling":1,"fixed":0},"minerList":[{"id":0,"kind":"p2pkh","address":"smFo5fMXqQU2CTMv97yXCu4kbcKbaooMRLb","label":null},{"id":1,"kind":"sapling","address":"ytestsapling1example","label":"rig1"}],"coinbaseCall":true,"pairs":{"addresses":1,"waiting":0,"inFlight":0,"concurrency":2,"requests":3,"failures":0,"lastRoundTripMs":180},"minBlockInterval":60,"nextBlockInSeconds":12,"held":null,"heldStale":0,"paceCandidates":5}' ;;
   *) exit 7 ;;
@@ -973,6 +978,56 @@ grep -q "image: $RELAY" "$c" && grep -q 'ipv4_address: "172.31.252.11"' "$c" && 
 ok "node_remote: a lightwallet's relay on its backend network at the node's address; lightwalletd starts at once (no import)"
 rm -rf "$D/yb-fast" "$O/net/yb-fast"
 grep -v '^PRIVATE_IP=' "$O/seed.env" > "$O/seed.env.new"; mv -f "$O/seed.env.new" "$O/seed.env"
+
+# 15. a mainnet lightwallet (profile main) restored from a state bundle: SHA256SUMS against the pin,
+#     the tarball against SHA256SUMS, extracted into the datadir before the node starts; lightwalletd
+#     without --yellowback, at once (no prefix import); refusals; a datadir with a chain is kept
+: > "$LOG"; rm -rf "$D/main" "$O/net/main" "$D/snapshot-cache"
+S="$T/snap"; mkdir -p "$S/src/main/blocks/index" "$S/src/main/chainstate" "$S/out"
+echo blk > "$S/src/main/blocks/blk00000.dat"; echo idx > "$S/src/main/blocks/index/000001.ldb"; echo cs > "$S/src/main/chainstate/000002.ldb"
+tar -czf "$S/out/ycash6-main-3100949-full-insight.tar.gz" -C "$S/src" main
+echo '{"height":3100949}' > "$S/out/manifest.json"
+(cd "$S/out" && sha256sum manifest.json ycash6-main-3100949-full-insight.tar.gz > SHA256SUMS)
+SPIN=$(sha256sum "$S/out/SHA256SUMS" | cut -d' ' -f1)
+MLC=$(jq -cn --argjson lw "$(echo "$LWC" | jq -c '.lightwallet')" --arg pin "$SPIN" '{
+  name: "main", profile: "main", network: "mainnet", image: "ghcr.io/example/ycashd@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  p2p_port: 8833, rpc_port: 8832, node_args: "", dnsseed: true,
+  extra_args: "-dbcache=450 -maxconnections=16 -disablewallet -listen=0 -addnode=peer.example.org:8833",
+  peers: ["192.0.2.10:8833"], prefix: null, insight: true,
+  snapshot: {base_url: "https://snapshots.example.org/main-insight/3100949/", sums_sha256: $pin, tarball: "ycash6-main-3100949-full-insight.tar.gz", height: 3100949},
+  lightwallet: ($lw + {yellowback: false})}')
+ML=$(echo "$MLC" | b64)
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.lightwallet.yellowback = true' | b64)" 2>/dev/null; then fail "applied a mainnet lightwallet with yellowback"; fi
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c 'del(.lightwallet.yellowback)' | b64)" 2>/dev/null; then fail "applied a mainnet lightwallet without yellowback false"; fi
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.snapshot.base_url = "http://snapshots.example.org/x/"' | b64)" 2>/dev/null; then fail "applied a snapshot over plain HTTP"; fi
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.snapshot.tarball = "../x.tar.gz"' | b64)" 2>/dev/null; then fail "applied a snapshot tarball with a path"; fi
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.network = "testnet"' | b64)" 2>/dev/null; then fail "applied a snapshot on a testnet"; fi
+[ ! -e "$D/main/node/blocks" ] || fail "a refused config extracted something"
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.snapshot.sums_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"' | b64)" 2>"$T/err"; then fail "applied a snapshot whose SHA256SUMS does not match the pin"; fi
+grep -q 'does not match the pin' "$T/err" && [ ! -e "$D/main/node/blocks" ] && [ ! -e "$O/net/main/compose.yaml" ] || fail "a wrong pin: refused, nothing extracted, nothing started: $(cat "$T/err")"
+cp "$S/out/ycash6-main-3100949-full-insight.tar.gz" "$S/good.tar.gz"; echo tampered >> "$S/out/ycash6-main-3100949-full-insight.tar.gz"
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$ML" 2>"$T/err"; then fail "applied a tampered snapshot tarball"; fi
+grep -q 'does not match SHA256SUMS' "$T/err" && [ ! -e "$D/main/node/blocks" ] && [ ! -e "$D/snapshot-cache/main/ycash6-main-3100949-full-insight.tar.gz" ] || fail "a tampered tarball: refused, deleted, nothing extracted: $(cat "$T/err")"
+mv -f "$S/good.tar.gz" "$S/out/ycash6-main-3100949-full-insight.tar.gz"
+ok "a mainnet lightwallet: yellowback on mainnet, plain HTTP, a path in the tarball's name, a snapshot on a testnet, a wrong pin and a tampered tarball refused, nothing extracted"
+: > "$LOG"
+FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$ML" 2>"$T/err" || { cat "$T/err"; fail "apply a mainnet lightwallet from a snapshot"; }
+N="$D/main/node"; c="$O/net/main/compose.yaml"; e="$O/net/main/node.env"
+[ "$(cat "$N/blocks/blk00000.dat")" = blk ] && [ -e "$N/blocks/index/000001.ldb" ] && [ -e "$N/chainstate/000002.ldb" ] && [ "$(cat "$N/snapshot/RESTORED")" = 3100949 ] && [ ! -e "$N/snapshot/stage" ] && [ ! -e "$N/main" ] \
+  && [ ! -e "$D/snapshot-cache/main/ycash6-main-3100949-full-insight.tar.gz" ] || fail "the snapshot extracted into the datadir's root, the tarball deleted: $(find "$N" "$D/snapshot-cache" | sort)"
+grep -qx 'YCASHD_NETWORK=mainnet' "$e" && grep -qx 'YCASHD_INSIGHT=1' "$e" && grep -qx 'YCASHD_RPC_PORT=8832' "$e" && grep -q -- ' -listen=0 ' "$e" && grep -q -- '-addnode=peer.example.org:8833' "$e" && grep -q -- '-disablewallet' "$e" \
+  && ! grep -q -- '-dnsseed=0' "$e" && ! grep -q -- '-testnet' "$e" && ! grep -q -- '-loadblock' "$e" && ! grep -q -- '-addnode=192.0.2.10' "$e" || fail "the mainnet node: indexes, mainnet RPC port, no listen, fixed peer, DNS seeds on, no wallet: $(cat "$e")"
+grep -q 'container_name: lightwalletd-main' "$c" && grep -q 'LWD_YELLOWBACK: "0"' "$c" && ! grep -q 'LWD_YELLOWBACK: "1"' "$c" && grep -qx 'rpcport=8832' "$D/main/lightwallet/lightwalletd.conf" || fail "lightwalletd at once, without --yellowback, on the mainnet RPC port: $(cat "$c")"
+grep -q 'curl -fsSL --proto =https .* -o .*/SHA256SUMS https://snapshots.example.org/main-insight/3100949/SHA256SUMS' "$LOG" || fail "the bundle fetched over HTTPS only"
+ok "a mainnet lightwallet: the snapshot checked and extracted into the datadir before the node starts; lightwalletd without --yellowback at once"
+: > "$LOG"
+FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$ML" 2>/dev/null || fail "re-apply the mainnet lightwallet"
+! grep -q 'snapshots.example.org' "$LOG" || fail "a restored datadir downloads nothing again"
+rm -f "$N/snapshot/RESTORED"; : > "$LOG"
+FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$ML" 2>"$T/err" || fail "apply on a datadir with a chain"
+grep -q 'datadir holds a chain' "$T/err" && ! grep -q 'snapshots.example.org' "$LOG" || fail "a datadir with a chain is left alone"
+ok "a mainnet lightwallet: a restored datadir, or one holding a chain, is never restored again"
+"$SEEDCTL" stop main 2>/dev/null; rm -rf "$D/main" "$O/net/main" "$D/snapshot-cache"; : > "$LOG"
 
 # 13. a host without the prefix tools (an instance made by this module revision, its root without
 #     the host_files output): an empty datadir refuses at once, nothing is fetched

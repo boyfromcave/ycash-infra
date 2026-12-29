@@ -130,8 +130,7 @@ variable "networks" {
     One explorer per host (it owns ports 80 and 443), never beside a pool.
 
     `lightwallet` (default none) runs a public light-wallet server beside that network's node
-    (README.md, "The lightwallet"): lightwalletd-dd with --yellowback (`image`, by digest:
-    lightwalletd-image.yml), a gRPC-web proxy (Envoy, `grpcweb_image`) and a TLS proxy (Caddy,
+    (README.md, "The lightwallet"): lightwalletd-dd (`image`, by digest: lightwalletd-image.yml), a gRPC-web proxy (Envoy, `grpcweb_image`) and a TLS proxy (Caddy,
     `proxy_image`). It needs `insight = true` (lightwalletd's address calls read the node's address
     index). `hostname` is the public name the proxy obtains a Let's Encrypt certificate for (its A
     record must point at the host's address; the optional contact is var.lightwallet_acme_email);
@@ -145,7 +144,19 @@ variable "networks" {
     it; `log_level` lightwalletd's (logrus 1-6, default 4 = info). The node's RPC is reachable from
     lightwalletd's fixed address on the host's internal network only; nothing but the proxy
     publishes a port. One lightwallet per host (it owns ports 80 and 443): never beside a pool or an
-    explorer.
+    explorer. `yellowback` (default: true on a testnet profile, false on main) runs lightwalletd with
+    --yellowback (the Yellowback service, which needs the node's yed_* commands); main refuses true.
+    On profile `main` (a mainnet light-wallet server) the node is mainnet's, with the same indexes.
+
+    `snapshot` (default none; profile main only) restores a published mainnet state bundle
+    (bundles/state/FORMAT.md, one tarball) into an empty datadir before the node's first start:
+    `base_url` the bundle's directory (https://.../, ending in /), `sums_sha256` the pinned sha256 of
+    its SHA256SUMS, `tarball` the tarball's name in it, `height` the bundle's height (informational,
+    shown by status). seedctl downloads SHA256SUMS and checks it against the pin, downloads the
+    tarball (resumable), checks it against SHA256SUMS, then extracts it into the datadir and deletes
+    it; nothing is extracted before both checks pass. A `full-insight` bundle needs `insight = true`
+    (its block index records -txindex and -insightexplorer). The data volume must hold the tarball and
+    the extracted datadir at once. A datadir that already holds a chain is left alone.
 
     `x402` (default none) runs the x402 demonstration beside that network's node (README.md, "The
     x402 host"; workspace docs/plans/x402-demonstrations.md §3.2): the paid chain-data API
@@ -251,6 +262,12 @@ variable "networks" {
     bootstrap  = optional(bool, true)
     extra_args = optional(string, "")
     seeds      = optional(list(string))
+    snapshot = optional(object({
+      base_url    = string
+      sums_sha256 = string
+      tarball     = string
+      height      = number
+    }))
     rpc_serve = optional(object({
       cidrs = list(string)
       zmq   = optional(bool, false)
@@ -322,6 +339,8 @@ variable "networks" {
       node_mem_limit_mb = optional(number, 2304)
       # lightwalletd's --log-level (logrus: 4 = info)
       log_level = optional(number, 4)
+      # lightwalletd's --yellowback; null = true on a testnet profile, false on main
+      yellowback = optional(bool)
     }))
     x402 = optional(object({
       hostname          = string
@@ -570,7 +589,7 @@ variable "networks" {
   }
   validation {
     condition = alltrue([for k, n in var.networks : n.lightwallet == null ? true : (
-      n.insight && n.pool == null && n.explorer == null && n.profile != "main" &&
+      n.insight && n.pool == null && n.explorer == null && (n.profile != "main" || n.lightwallet.yellowback != true) &&
       can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", n.lightwallet.hostname)) &&
       alltrue([for i in [n.lightwallet.image, n.lightwallet.grpcweb_image, n.lightwallet.proxy_image] :
       can(regex("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$", i))]) &&
@@ -580,7 +599,7 @@ variable "networks" {
       n.lightwallet.node_mem_limit_mb >= 512 && n.lightwallet.node_mem_limit_mb <= 65536 && floor(n.lightwallet.node_mem_limit_mb) == n.lightwallet.node_mem_limit_mb &&
       n.lightwallet.log_level >= 1 && n.lightwallet.log_level <= 6 && floor(n.lightwallet.log_level) == n.lightwallet.log_level
     )])
-    error_message = "networks: a lightwallet needs insight = true, a testnet profile, no pool and no explorer; hostname a lowercase DNS name; image, grpcweb_image and proxy_image pinned by digest; grpcweb_origins one or more http(s)://host[:port], never \"*\"; mem_limit_mb 256-65536, node_mem_limit_mb 512-65536, log_level 1-6, whole numbers."
+    error_message = "networks: a lightwallet needs insight = true, no pool and no explorer (and on main, yellowback not true); hostname a lowercase DNS name; image, grpcweb_image and proxy_image pinned by digest; grpcweb_origins one or more http(s)://host[:port], never \"*\"; mem_limit_mb 256-65536, node_mem_limit_mb 512-65536, log_level 1-6, whole numbers."
   }
   validation {
     condition = alltrue([for k, n in var.networks : n.x402 == null ? true : (
@@ -742,6 +761,16 @@ variable "networks" {
   validation {
     condition     = !contains([for k, n in var.networks : n.profile if n.enabled], "main") || length([for k, n in var.networks : k if n.enabled]) == 1
     error_message = "networks: main is a stack of its own (own state, own addresses, own account), never enabled beside a testnet."
+  }
+  validation {
+    condition = alltrue([for k, n in var.networks : n.snapshot == null ? true : (
+      n.profile == "main" && n.node_remote == null &&
+      can(regex("^https://[A-Za-z0-9._~/%-]+/$", n.snapshot.base_url)) &&
+      can(regex("^[0-9a-f]{64}$", n.snapshot.sums_sha256)) &&
+      can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.tar\\.gz$", n.snapshot.tarball)) &&
+      n.snapshot.height >= 1 && floor(n.snapshot.height) == n.snapshot.height
+    )])
+    error_message = "networks: a snapshot on profile main only (the testnets restore a prefix), never with node_remote; base_url https://.../ (ending in /), sums_sha256 64 lowercase hex, tarball a file name ending in .tar.gz, height a whole number of at least 1."
   }
 }
 
