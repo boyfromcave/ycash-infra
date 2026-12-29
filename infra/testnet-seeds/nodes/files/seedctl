@@ -91,6 +91,12 @@ check_config() { # file name
       and (.prefix.magic | test("^[0-9a-f]{8}$"))
       and (.prefix.last_height | type == "number")
       and ((.prefix.network // "zcash-testnet") | test("^(zcash-testnet|ycash-mainnet)$"))))
+    and (.snapshot == null or (
+      (.network == "mainnet") and (.prefix == null) and (.node_remote == null)
+      and (.snapshot.base_url | test("^https://[A-Za-z0-9._~/%-]+/$"))
+      and (.snapshot.sums_sha256 | test("^[0-9a-f]{64}$"))
+      and (.snapshot.tarball | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.tar\\.gz$"))
+      and (.snapshot.height | type == "number" and . >= 1 and . == floor)))
     and (.pool == null or (
       (.network == "testnet")
       and (.pool.image | test("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$"))
@@ -569,6 +575,56 @@ bootstrap() { # net file
   touch "$N/prefix/FRAMED"
 }
 
+# An empty datadir only (mainnet, `snapshot`): a published state bundle (bundles/state/FORMAT.md, one
+# tarball) restored before the node's first start. SHA256SUMS is checked against the pin, the tarball
+# (a resumable download into snapshot-cache/NET) against SHA256SUMS; only then is it extracted, into
+# NET/node/snapshot/stage, and its files moved into the datadir. The tarball is deleted afterwards
+# (a reset downloads it again); NET/node/snapshot/RESTORED records the height.
+snap_fetch() { # url file: resumable; a file already complete (the server refuses the range) is kept
+  local len
+  curl -fsSL --proto '=https' --retry 5 --connect-timeout 30 -C - -o "$2" "$1" && return 0
+  len=$(curl -fsSIL --proto '=https' --connect-timeout 30 "$1" | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n }')
+  [ -n "$len" ] && [ -e "$2" ] && [ "$(stat -c %s "$2")" = "$len" ]
+}
+snapshot_restore() { # net file
+  local net=$1 f=$2 N="$D/$1/node" C base pin tb want got x other=""
+  [ "$(cfg "$f" '.snapshot != null')" = true ] || return 0
+  [ ! -e "$N/snapshot/RESTORED" ] || return 0
+  for x in "$N"/* "$N"/.[!.]*; do
+    [ -e "$x" ] || continue
+    [ "${x##*/}" = snapshot ] || other="$other ${x##*/}"
+  done
+  if [ -n "$other" ]; then log "$net: datadir holds a chain:$other; no snapshot restore"; return 0; fi
+  base=$(cfg "$f" .snapshot.base_url); pin=$(cfg "$f" .snapshot.sums_sha256); tb=$(cfg "$f" .snapshot.tarball)
+  C="$D/snapshot-cache/$net"
+  if [ "$(cat "$C/PIN" 2>/dev/null || true)" != "$pin" ]; then
+    log "$net: snapshot: new pin $pin"
+    rm -rf "$C"; mkdir -p "$C"; echo "$pin" > "$C/PIN"
+  fi
+  retry curl -fsSL --proto '=https' --connect-timeout 30 -o "$C/SHA256SUMS" "${base}SHA256SUMS" || die "$net: could not fetch ${base}SHA256SUMS"
+  got=$(sha256sum "$C/SHA256SUMS" | cut -d' ' -f1)
+  [ "$got" = "$pin" ] || die "$net: the snapshot's SHA256SUMS ($got) does not match the pin $pin; nothing restored, $net not started"
+  want=$(awk -v t="$tb" '$2 == t || $2 == "*" t { print $1 }' "$C/SHA256SUMS")
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "$net: $tb is not listed in the snapshot's SHA256SUMS; $net not started"
+  if [ ! -e "$C/$tb.done" ]; then
+    log "$net: snapshot: downloading $base$tb (height $(cfg "$f" .snapshot.height))"
+    retry snap_fetch "$base$tb" "$C/$tb" || die "$net: the snapshot download failed (an apply resumes it)"
+    got=$(sha256sum "$C/$tb" | cut -d' ' -f1)
+    if [ "$got" != "$want" ]; then rm -f "${C:?}/$tb"; die "$net: $tb ($got) does not match SHA256SUMS ($want); deleted, nothing restored, $net not started"; fi
+    touch "$C/$tb.done"
+  fi
+  log "$net: snapshot: verified; extracting into the datadir"
+  rm -rf "$N/snapshot"; mkdir -p "$N/snapshot/stage"
+  tar -xzf "$C/$tb" -C "$N/snapshot/stage" --strip-components=1 --no-same-owner || die "$net: the snapshot did not extract (disk space?); $net not started"
+  for x in "$N/snapshot/stage"/* "$N/snapshot/stage"/.[!.]*; do
+    [ -e "$x" ] || continue
+    mv "$x" "$N/"
+  done
+  rm -rf "$N/snapshot/stage" "${C:?}/$tb" "$C/$tb.done"
+  cfg "$f" .snapshot.height > "$N/snapshot/RESTORED"
+  log "$net: snapshot restored (height $(cfg "$f" .snapshot.height)); the node syncs the rest from its peers"
+}
+
 wait_rpc() { # net seconds
   local i=0
   while [ "$i" -lt "$2" ]; do
@@ -621,6 +677,10 @@ apply() { # net config-b64 | net - (the config is already in NET/desired.json)
   if ! nr_of "$tmp"; then
     job_phase "preparing the chain (prefix download and framing when the datadir is empty)"
     bootstrap "$net" "$tmp"
+    if [ "$(cfg "$tmp" '.snapshot != null')" = true ]; then
+      job_phase "restoring the mainnet snapshot (download, check, extract) into an empty datadir"
+      snapshot_restore "$net" "$tmp"
+    fi
     # an x402 host's faucet wallet, moved aside by a reset, returns once the bootstrap has seen the
     # empty datadir (seedctl-x402); with node_remote the wallet is the remote node's
     if x4_of "$tmp"; then need_x402; x402_restore_wallet "$net"; fi

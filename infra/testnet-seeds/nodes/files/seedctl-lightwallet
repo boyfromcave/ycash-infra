@@ -5,7 +5,8 @@
 #
 # seedctl-lightwallet: the light-wallet half of seedctl (sourced by seedctl, never run by itself). A
 # network whose config has a `lightwallet` runs a public light-wallet server beside its node
-# (README.md, "The lightwallet"): lightwalletd-dd (--yellowback), a gRPC-web proxy (Envoy) and a TLS
+# (README.md, "The lightwallet"): lightwalletd-dd (--yellowback unless the config says yellowback
+# false, mainnet's default), a gRPC-web proxy (Envoy) and a TLS
 # proxy (Caddy) on one public name, native gRPC for the apps and gRPC-web for the web wallet on the
 # same port. Installed beside seedctl by the deploy workflow (the module's host_files, `seedctl
 # install-files`), kept on the data volume for `boot`.
@@ -29,7 +30,9 @@ LW_NODE_SWAP_MB=2048
 # Envoy's configuration.
 lightwallet_check() { # file name
   jq -e --arg digest "$LW_DIGEST_RE" '
-    (.insight == true) and (.pool == null) and (.explorer == null) and (.network == "testnet")
+    (.insight == true) and (.pool == null) and (.explorer == null)
+    and (.network == "testnet" or (.network == "mainnet" and .lightwallet.yellowback == false))
+    and (.lightwallet.yellowback == null or .lightwallet.yellowback == false)
     and (.lightwallet.hostname | test("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"))
     and ((.lightwallet.acme_email // "") | test("^([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)?$"))
     and (.lightwallet.tls | type == "boolean")
@@ -254,7 +257,7 @@ YAML
     environment:
       LWD_CONF_PATH: /etc/lightwalletd/ycash.conf
       LWD_INSECURE: "1"
-      LWD_YELLOWBACK: "1"
+      LWD_YELLOWBACK: "$(cfg "$f" 'if .lightwallet.yellowback == false then "0" else "1" end')"
       LWD_TRUSTED_PROXY_CIDRS: "$LW_GRPCWEB/32"
       LWD_LOG_LEVEL: "$(cfg "$f" .lightwallet.log_level)"
     volumes: ["$L/lightwalletd.conf:/etc/lightwalletd/ycash.conf:ro", "$L/cache:/var/lib/lightwalletd"]

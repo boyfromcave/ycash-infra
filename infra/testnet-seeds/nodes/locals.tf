@@ -122,6 +122,9 @@ locals {
     } : null
     },
     n.insight ? { insight = true } : {},
+    # a mainnet state bundle restored into an empty datadir (files/seedctl, snapshot_restore); only
+    # when set, so a network without one keeps the config it had before the option
+    n.snapshot == null ? {} : { snapshot = n.snapshot },
     n.zmq != null || n.explorer != null || try(n.rpc_serve.zmq, false) ? { zmq_port = coalesce(n.zmq, 28332) } : {},
     # hosts, rpc_serve and node_remote appear only when set, as the options above (README.md,
     # "Shared nodes"): the hosts of this root that run the network (seedctl leaves it out elsewhere);
@@ -169,7 +172,8 @@ locals {
       }, n.explorer.p2p_inbound ? { p2p_inbound = true } : {}, n.explorer.pools == null ? {} : { pools = n.explorer.pools },
     n.explorer.image_auth == null ? {} : { image_auth = n.explorer.image_auth }) },
     # The light-wallet server beside this network's node (files/seedctl-lightwallet).
-    n.lightwallet == null ? {} : { lightwallet = {
+    # `yellowback` appears only when off (main's default), so a testnet lightwallet keeps its config.
+    n.lightwallet == null ? {} : { lightwallet = merge({
       hostname          = n.lightwallet.hostname
       acme_email        = var.lightwallet_acme_email
       tls               = n.lightwallet.tls
@@ -180,7 +184,7 @@ locals {
       mem_limit_mb      = n.lightwallet.mem_limit_mb
       node_mem_limit_mb = n.lightwallet.node_mem_limit_mb
       log_level         = n.lightwallet.log_level
-    } },
+    }, coalesce(n.lightwallet.yellowback, n.testnet) ? {} : { yellowback = false }) },
     # The x402 demonstration beside this network's node (files/seedctl-x402).
     n.x402 == null ? {} : { x402 = {
       hostname                 = n.x402.hostname

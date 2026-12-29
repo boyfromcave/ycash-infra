@@ -868,6 +868,44 @@ What a `lightwallet` adds, per host (`files/seedctl-lightwallet`, seedctl's ligh
 - **The certificate contact** (`lightwallet_acme_email`, optional) is handled as the explorer's
   (sensitive in the module, root-only on the host).
 
+### A mainnet lightwallet (profile `main`, `snapshot`)
+
+The same `lightwallet` on a network of profile `main` serves mainnet. Differences from a testnet one:
+
+- lightwalletd runs without `--yellowback` (`lightwallet.yellowback`, default false on `main`, true on
+  the testnets; `main` refuses true): mainnet has no `yed_*` commands.
+- The node is mainnet's (no `-testnet`, RPC 8832, P2P 8833, DNS seeds on) with the same indexes
+  (`insight = true`). Give it fixed peers and `-listen=0` in `extra_args`, as the testnet host does.
+- There is no prefix. `snapshot` restores a published mainnet state bundle (`bundles/state/FORMAT.md`,
+  one tarball, flavour `full-insight` for the indexes) into the empty datadir before the node's first
+  start. seedctl fetches `SHA256SUMS` from `base_url` and checks it against `sums_sha256`, fetches the
+  tarball into `/srv/ycash-data/snapshot-cache/<key>` (resumable; an apply after a failed one
+  resumes), checks it against `SHA256SUMS`, extracts it into `<key>/node/snapshot/stage` and moves its
+  files into the datadir, then deletes the tarball. Nothing is extracted before both checks pass.
+  `<key>/node/snapshot/RESTORED` records the height; a datadir that holds a chain is never restored
+  again. A reset deletes the chain, so the next apply downloads the tarball again. The data volume
+  must hold the tarball and the extracted datadir at once.
+- The node then syncs from the bundle's height to the tip from its peers; lightwalletd starts at once
+  (no prefix import) and fills its cache from Sapling's activation.
+
+```hcl
+networks = {
+  main = {
+    profile    = "main"
+    insight    = true
+    extra_args = "-listen=0 -addnode=<peer>:8833"
+    snapshot = {
+      base_url    = "https://<cdn>/main-insight/<H>/"
+      sums_sha256 = "<sha256 of that SHA256SUMS>"
+      tarball     = "ycash6-main-<H>-full-insight.tar.gz"
+      height      = <H>
+    }
+    lightwallet = { hostname = "<the server's name>", grpcweb_origins = [...], image = "...", grpcweb_image = "...", proxy_image = "..." }
+  }
+}
+prefix = null
+```
+
 ## The x402 host (a network's `x402`)
 
 The same module, called from a fifth root with its own state, makes an **x402 host**: one small

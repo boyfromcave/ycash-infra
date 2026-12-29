@@ -740,6 +740,66 @@ run "lightwallet_plain_http_and_origins" {
   }
 }
 
+run "mainnet_lightwallet_from_a_snapshot" {
+  variables {
+    seeds    = { "seed-0" = { allocation_id = "eipalloc-00000000000000000", public_ip = "192.0.2.40" } }
+    prefix   = null
+    networks = { main = { profile = "main", insight = true, extra_args = "-listen=0 -addnode=peer.example.org:8833", snapshot = { base_url = "https://snapshots.example.org/main-insight/3100949/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "ycash6-main-3100949-full-insight.tar.gz", height = 3100949 }, lightwallet = { hostname = "lightwallet.example.org", grpcweb_origins = ["https://wallet.example.org"], image = "ghcr.io/example/lightwalletd@sha256:6666666666666666666666666666666666666666666666666666666666666666", grpcweb_image = "docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777", proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444" } } }
+  }
+  assert {
+    condition     = jsondecode(base64decode(output.network_configs["main"])).network == "mainnet" && jsondecode(base64decode(output.network_configs["main"])).insight && jsondecode(base64decode(output.network_configs["main"])).prefix == null && endswith(jsondecode(base64decode(output.network_configs["main"])).extra_args, "-listen=0 -addnode=peer.example.org:8833 -disablewallet")
+    error_message = "a mainnet lightwallet's node: mainnet, the indexes, no prefix, no wallet"
+  }
+  assert {
+    condition     = jsonencode(jsondecode(base64decode(output.network_configs["main"])).snapshot) == jsonencode({ base_url = "https://snapshots.example.org/main-insight/3100949/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "ycash6-main-3100949-full-insight.tar.gz", height = 3100949 })
+    error_message = "the snapshot as given"
+  }
+  assert {
+    condition     = jsondecode(base64decode(output.network_configs["main"])).lightwallet.yellowback == false
+    error_message = "main: lightwalletd without --yellowback"
+  }
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.p2p) == 0 && jsonencode(sort([for r in aws_vpc_security_group_ingress_rule.lightwallet : tostring(r.from_port)])) == jsonencode(["443", "80"]) && jsonencode(sort(keys(local.host_files))) == jsonencode(["seedctl-lightwallet"])
+    error_message = "inbound 443 and 80 only; no prefix tools, seedctl's lightwallet half"
+  }
+}
+
+run "testnet_lightwallet_config_has_no_yellowback_key" {
+  variables {
+    networks = { yb-fast = { profile = "fast", insight = true, lightwallet = { hostname = "lightwallet.example.org", grpcweb_origins = ["https://wallet.example.org"], image = "ghcr.io/example/lightwalletd@sha256:6666666666666666666666666666666666666666666666666666666666666666", grpcweb_image = "docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777", proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444" } } }
+  }
+  assert {
+    condition     = !contains(keys(jsondecode(base64decode(output.network_configs["yb-fast"])).lightwallet), "yellowback") && !contains(keys(jsondecode(base64decode(output.network_configs["yb-fast"]))), "snapshot")
+    error_message = "a testnet lightwallet keeps the config it had (no yellowback, no snapshot key)"
+  }
+}
+
+run "refuses_yellowback_on_a_mainnet_lightwallet" {
+  command = plan
+  variables {
+    prefix   = null
+    networks = { main = { profile = "main", insight = true, lightwallet = { hostname = "lightwallet.example.org", grpcweb_origins = ["https://wallet.example.org"], image = "ghcr.io/example/lightwalletd@sha256:6666666666666666666666666666666666666666666666666666666666666666", grpcweb_image = "docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777", proxy_image = "docker.io/library/caddy@sha256:4444444444444444444444444444444444444444444444444444444444444444", yellowback = true } } }
+  }
+  expect_failures = [var.networks]
+}
+
+run "refuses_a_snapshot_on_a_testnet" {
+  command = plan
+  variables {
+    networks = { yb-fast = { profile = "fast", snapshot = { base_url = "https://snapshots.example.org/main-insight/3100949/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "ycash6-main-3100949-full-insight.tar.gz", height = 3100949 } } }
+  }
+  expect_failures = [var.networks]
+}
+
+run "refuses_a_snapshot_over_http" {
+  command = plan
+  variables {
+    prefix   = null
+    networks = { main = { profile = "main", snapshot = { base_url = "http://snapshots.example.org/x/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "x.tar.gz", height = 1 } } }
+  }
+  expect_failures = [var.networks]
+}
+
 run "refuses_a_lightwallet_without_insight" {
   command = plan
   variables {
