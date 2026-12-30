@@ -629,7 +629,7 @@ class Api:
                   "pq_channel", "vault", "vault_intent", "transparent_other", "orchard", "yugen", "other")
         labels = {"sapling": "Sapling", "sprout": "Sprout", "transparent_ecc": "Transparent (ECC)",
                   "pq_falcon": "Post-quantum Falcon (FN-DSA-512)", "pq_slh_dsa": "Post-quantum SLH-DSA (SLH-DSA-SHA2-128s)",
-                  "pq_bonsai": "Post-quantum Bonsai", "pq_other": "Other post-quantum schemes",
+                  "pq_bonsai": "Post-quantum Bonsai (ZPQ-B2SB-160)", "pq_other": "Other post-quantum schemes",
                   "pq_multisig": "Post-quantum multisig (shared Falcon addresses)", "transparent_other": "Other transparent pools",
                   "pq_channel": "Post-quantum channels", "vault": "Vault (locked in vaults)",
                   "vault_intent": "Vault intents (released, waiting out their delay)", "orchard": "Orchard", "yugen": "Yugen", "other": "Other pools",
