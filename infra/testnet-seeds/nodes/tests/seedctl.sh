@@ -939,6 +939,31 @@ for bad in '.rpc_serve.cidrs = ["0.0.0.0/0"]' '.rpc_serve.cidrs = ["203.0.113.0/
 done
 ok "rpc_serve: RPC bound to the private address too, admitted from the peered CIDRs only, ZMQ there, one rpcauth login per client (one revoked alone); public ranges refused"
 
+# a shared node given the indexes from a testnet bundle in parts (reset): its wallets are kept aside
+# and return; the chain is the bundle's; a second reset with wallets still aside is refused
+rm -rf "$D/yb-fast" "$O/net/yb-fast" "$D/snapshot-cache"; : > "$LOG"
+S2="$T/snap2"; mkdir -p "$S2/src/data/testnet3/blocks/index" "$S2/src/data/testnet3/insight-index" "$S2/out"
+echo fastblk > "$S2/src/data/testnet3/blocks/blk00000.dat"; echo ins > "$S2/src/data/testnet3/insight-index/000003.ldb"
+tar -czf "$S2/whole.tar.gz" -C "$S2/src" data
+split -b 64 -d -a 3 "$S2/whole.tar.gz" "$S2/out/ycash6-testnet-yb-fast-540000-full-insight.tar.gz."
+[ -e "$S2/out/ycash6-testnet-yb-fast-540000-full-insight.tar.gz.001" ] || fail "the test bundle has fewer than two parts"
+(cd "$S2/out" && sha256sum ycash6-testnet-yb-fast-540000-full-insight.tar.gz.* > SHA256SUMS)
+SNSRV=$(echo "$SRV" | base64 -d | jq -c --arg pin "$(sha256sum "$S2/out/SHA256SUMS" | cut -d' ' -f1)" '.insight = true
+  | .snapshot = {base_url: "https://snapshots.example.org/testnet-yb-fast-insight/540000/", sums_sha256: $pin, tarball: "ycash6-testnet-yb-fast-540000-full-insight.tar.gz", height: 540000}' | b64)
+N="$D/yb-fast/node"; mkdir -p "$N/testnet3/blocks" "$N/export"
+echo oldblk > "$N/testnet3/blocks/blk00000.dat"; echo pool > "$N/testnet3/wallet.dat"; echo faucet > "$N/testnet3/wallet-x402.dat"; echo exp > "$N/export/faucet1"
+FAKE_SNAP_DIR="$S2/out" "$SEEDCTL" apply yb-fast "$SNSRV" 2>"$T/err" || { cat "$T/err"; fail "apply a shared node with a snapshot over a chain"; }
+grep -q 'datadir holds a chain' "$T/err" && [ "$(cat "$N/testnet3/blocks/blk00000.dat")" = oldblk ] || fail "apply alone leaves an existing chain: $(cat "$T/err")"
+FAKE_SNAP_DIR="$S2/out" "$SEEDCTL" reset yb-fast "$SNSRV" 2>"$T/err" || { cat "$T/err"; fail "reset a shared node onto a snapshot"; }
+[ "$(cat "$N/testnet3/blocks/blk00000.dat")" = fastblk ] && [ -e "$N/testnet3/insight-index/000003.ldb" ] && [ "$(cat "$N/snapshot/RESTORED")" = 540000 ] \
+  && [ "$(cat "$N/testnet3/wallet.dat")" = pool ] && [ "$(cat "$N/testnet3/wallet-x402.dat")" = faucet ] && [ "$(cat "$N/export/faucet1")" = exp ] && [ ! -e "$D/yb-fast/wallet-keep" ] \
+  && [ -z "$(find "$D/snapshot-cache/yb-fast" -name '*.tar.gz.*')" ] && ! grep -q -- '-loadblock' "$O/net/yb-fast/node.env" || fail "reset: the bundle's chain from its parts, the wallets and the export back, the parts deleted: $(find "$N" "$D/yb-fast" -maxdepth 3 | sort; cat "$T/err")"
+mkdir -p "$D/yb-fast/wallet-keep/testnet3"; echo stale > "$D/yb-fast/wallet-keep/testnet3/wallet.dat"
+if FAKE_SNAP_DIR="$S2/out" "$SEEDCTL" reset yb-fast "$SNSRV" 2>"$T/err"; then fail "reset with wallets still aside"; fi
+grep -q "still holds wallets" "$T/err" && [ "$(cat "$N/testnet3/wallet.dat")" = pool ] && [ "$(cat "$N/testnet3/blocks/blk00000.dat")" = fastblk ] || fail "a second reset with wallets aside: refused before deleting anything: $(cat "$T/err")"
+rm -rf "$D/yb-fast/wallet-keep"
+ok "a shared node onto a testnet bundle in parts by reset: every part checked, the chain replaced, wallet.dat, wallet-*.dat and the export kept; a reset with wallets still aside refused"
+
 rm -rf "$D/yb-fast" "$O/net/yb-fast"; : > "$LOG"
 RELAY="docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777"
 RPOOL=$(echo "$POOLED" | base64 -d | jq -c --arg pw "$PW" --arg r "$RELAY" '.prefix = null | .node_remote = {host: "10.77.0.5", rpc_port: 18832, relay_image: $r, user: "shared", password: $pw}' | b64)
@@ -1001,7 +1026,7 @@ if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.lightwa
 if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c 'del(.lightwallet.yellowback)' | b64)" 2>/dev/null; then fail "applied a mainnet lightwallet without yellowback false"; fi
 if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.snapshot.base_url = "http://snapshots.example.org/x/"' | b64)" 2>/dev/null; then fail "applied a snapshot over plain HTTP"; fi
 if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.snapshot.tarball = "../x.tar.gz"' | b64)" 2>/dev/null; then fail "applied a snapshot tarball with a path"; fi
-if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.network = "testnet"' | b64)" 2>/dev/null; then fail "applied a snapshot on a testnet"; fi
+if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.prefix = {base_url: "https://example.org/prefix", sums_sha256: "c7b55a2a6770df8108d910572cca2dbf643a0418eb0b2d556879928a43cbc403", last_height: 510247, network: "zcash-testnet", magic: "f77962d3"}' | b64)" 2>/dev/null; then fail "applied a snapshot beside a prefix"; fi
 [ ! -e "$D/main/node/blocks" ] || fail "a refused config extracted something"
 if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$(echo "$MLC" | jq -c '.snapshot.sums_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"' | b64)" 2>"$T/err"; then fail "applied a snapshot whose SHA256SUMS does not match the pin"; fi
 grep -q 'does not match the pin' "$T/err" && [ ! -e "$D/main/node/blocks" ] && [ ! -e "$O/net/main/compose.yaml" ] || fail "a wrong pin: refused, nothing extracted, nothing started: $(cat "$T/err")"
@@ -1009,7 +1034,7 @@ cp "$S/out/ycash6-main-3100949-full-insight.tar.gz" "$S/good.tar.gz"; echo tampe
 if FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$ML" 2>"$T/err"; then fail "applied a tampered snapshot tarball"; fi
 grep -q 'does not match SHA256SUMS' "$T/err" && [ ! -e "$D/main/node/blocks" ] && [ ! -e "$D/snapshot-cache/main/ycash6-main-3100949-full-insight.tar.gz" ] || fail "a tampered tarball: refused, deleted, nothing extracted: $(cat "$T/err")"
 mv -f "$S/good.tar.gz" "$S/out/ycash6-main-3100949-full-insight.tar.gz"
-ok "a mainnet lightwallet: yellowback on mainnet, plain HTTP, a path in the tarball's name, a snapshot on a testnet, a wrong pin and a tampered tarball refused, nothing extracted"
+ok "a mainnet lightwallet: yellowback on mainnet, plain HTTP, a path in the tarball's name, a snapshot beside a prefix, a wrong pin and a tampered tarball refused, nothing extracted"
 : > "$LOG"
 FAKE_SNAP_DIR="$S/out" "$SEEDCTL" apply main "$ML" 2>"$T/err" || { cat "$T/err"; fail "apply a mainnet lightwallet from a snapshot"; }
 N="$D/main/node"; c="$O/net/main/compose.yaml"; e="$O/net/main/node.env"
