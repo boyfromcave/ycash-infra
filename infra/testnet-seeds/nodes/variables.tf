@@ -148,13 +148,16 @@ variable "networks" {
     --yellowback (the Yellowback service, which needs the node's yed_* commands); main refuses true.
     On profile `main` (a mainnet light-wallet server) the node is mainnet's, with the same indexes.
 
-    `snapshot` (default none; profile main only) restores a published mainnet state bundle
-    (bundles/state/FORMAT.md, one tarball) into an empty datadir before the node's first start:
+    `snapshot` (default none) restores a published state bundle (bundles/state/FORMAT.md: one
+    tarball, or its parts `<tarball>.000`, `.001`, ...) into an empty datadir before the node's first
+    start, instead of the profile's prefix (a testnet network with a snapshot has no prefix):
     `base_url` the bundle's directory (https://.../, ending in /), `sums_sha256` the pinned sha256 of
-    its SHA256SUMS, `tarball` the tarball's name in it, `height` the bundle's height (informational,
-    shown by status). seedctl downloads SHA256SUMS and checks it against the pin, downloads the
-    tarball (resumable), checks it against SHA256SUMS, then extracts it into the datadir and deletes
-    it; nothing is extracted before both checks pass. A `full-insight` bundle needs `insight = true`
+    its SHA256SUMS, `tarball` the tarball's name (the whole stream's, for a bundle in parts), `height`
+    the bundle's height (informational, shown by status). seedctl downloads SHA256SUMS and checks it
+    against the pin, downloads the tarball or each part (resumable), checks each against SHA256SUMS,
+    then extracts the stream into the datadir and deletes the downloads; nothing is extracted before
+    every check passes. An existing datadir takes a snapshot only through `reset`; a network with
+    `rpc_serve` keeps its wallet files across that reset (README, "Shared nodes"). A `full-insight` bundle needs `insight = true`
     (its block index records -txindex and -insightexplorer). The data volume must hold the tarball and
     the extracted datadir at once. A datadir that already holds a chain is left alone.
 
@@ -764,13 +767,13 @@ variable "networks" {
   }
   validation {
     condition = alltrue([for k, n in var.networks : n.snapshot == null ? true : (
-      n.profile == "main" && n.node_remote == null &&
+      n.node_remote == null &&
       can(regex("^https://[A-Za-z0-9._~/%-]+/$", n.snapshot.base_url)) &&
       can(regex("^[0-9a-f]{64}$", n.snapshot.sums_sha256)) &&
       can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.tar\\.gz$", n.snapshot.tarball)) &&
       n.snapshot.height >= 1 && floor(n.snapshot.height) == n.snapshot.height
     )])
-    error_message = "networks: a snapshot on profile main only (the testnets restore a prefix), never with node_remote; base_url https://.../ (ending in /), sums_sha256 64 lowercase hex, tarball a file name ending in .tar.gz, height a whole number of at least 1."
+    error_message = "networks: a snapshot never with node_remote; base_url https://.../ (ending in /), sums_sha256 64 lowercase hex, tarball a file name ending in .tar.gz, height a whole number of at least 1."
   }
 }
 

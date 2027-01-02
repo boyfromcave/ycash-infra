@@ -113,7 +113,7 @@ locals {
     n.pool.quote == null ? {} : { quote = { image = n.pool.quote.image, poll_seconds = n.pool.quote.poll_seconds } })
     # a light attestor host has no node, so no chain to bootstrap
     # (nor a host on a remote node: node_remote)
-    prefix = n.testnet && n.bootstrap && var.prefix != null && try(n.attestors.backend, "node") != "lightwalletd" && n.node_remote == null ? {
+    prefix = n.testnet && n.bootstrap && var.prefix != null && try(n.attestors.backend, "node") != "lightwalletd" && n.node_remote == null && n.snapshot == null ? {
       base_url    = local.profile_prefix[n.profile].base_url
       sums_sha256 = local.profile_prefix[n.profile].sums_sha256
       last_height = local.profile_prefix[n.profile].last_height
@@ -122,8 +122,8 @@ locals {
     } : null
     },
     n.insight ? { insight = true } : {},
-    # a mainnet state bundle restored into an empty datadir (files/seedctl, snapshot_restore); only
-    # when set, so a network without one keeps the config it had before the option
+    # a state bundle restored into an empty datadir instead of the prefix (files/seedctl,
+    # snapshot_restore); only when set, so a network without one keeps the config it had before
     n.snapshot == null ? {} : { snapshot = n.snapshot },
     n.zmq != null || n.explorer != null || try(n.rpc_serve.zmq, false) ? { zmq_port = coalesce(n.zmq, 28332) } : {},
     # hosts, rpc_serve and node_remote appear only when set, as the options above (README.md,

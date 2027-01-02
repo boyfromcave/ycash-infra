@@ -877,11 +877,12 @@ The same `lightwallet` on a network of profile `main` serves mainnet. Difference
 - The node is mainnet's (no `-testnet`, RPC 8832, P2P 8833, DNS seeds on) with the same indexes
   (`insight = true`). Give it fixed peers and `-listen=0` in `extra_args`, as the testnet host does.
 - There is no prefix. `snapshot` restores a published mainnet state bundle (`bundles/state/FORMAT.md`,
-  one tarball, flavour `full-insight` for the indexes) into the empty datadir before the node's first
-  start. seedctl fetches `SHA256SUMS` from `base_url` and checks it against `sums_sha256`, fetches the
-  tarball into `/srv/ycash-data/snapshot-cache/<key>` (resumable; an apply after a failed one
-  resumes), checks it against `SHA256SUMS`, extracts it into `<key>/node/snapshot/stage` and moves its
-  files into the datadir, then deletes the tarball. Nothing is extracted before both checks pass.
+  one tarball or its parts `<tarball>.000`, `.001`, ..., flavour `full-insight` for the indexes) into
+  the empty datadir before the node's first start. seedctl fetches `SHA256SUMS` from `base_url` and
+  checks it against `sums_sha256`, fetches the tarball or each part into
+  `/srv/ycash-data/snapshot-cache/<key>` (resumable; an apply after a failed one resumes), checks each
+  against `SHA256SUMS`, extracts the stream into `<key>/node/snapshot/stage` and moves its files into
+  the datadir, then deletes the downloads. Nothing is extracted before every check passes.
   `<key>/node/snapshot/RESTORED` records the height; a datadir that holds a chain is never restored
   again. A reset deletes the chain, so the next apply downloads the tarball again. The data volume
   must hold the tarball and the extracted datadir at once.
@@ -1189,6 +1190,16 @@ them over RPC (and ZMQ) on a private network. Five settings do it:
   table (inline, as its default route, so a peering route made beside it would be removed). The
   peering connections themselves are the caller's (one per client VPC and serving VPC); the layer's
   `vpc` output (id, CIDR, route table) and `private_ips` output are what the caller needs for them.
+
+**A testnet node from a snapshot.** `snapshot` works on a testnet profile too (the fast testnet's
+`full-insight` bundles, `testnet-yb-fast-insight/<H>/`): the network then has no prefix, and the
+bundle fills its empty datadir as on `main`. To give an existing node the indexes (`insight` on a
+datadir built without them needs a reindex), set `insight` and `snapshot` together, apply the root,
+then `reset` that network: the chain is deleted and restored from the bundle. A network with
+`rpc_serve` keeps its wallet files across a reset (`wallet.dat` and `wallet-*.dat`, in the datadir or
+its network directory, and the export directory): they move to `<key>/wallet-keep` and return once
+the bundle is in place; a file the new datadir already has is not overwritten and stays there. A
+reset refuses to start while `wallet-keep` still holds files from an earlier one.
 
 A client needs the serving node to carry what its services need: `insight` (`-txindex
 -insightexplorer`) for the explorer, the lightwallet and the x402 host; ZMQ for the explorer; a

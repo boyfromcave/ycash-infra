@@ -783,10 +783,40 @@ run "refuses_yellowback_on_a_mainnet_lightwallet" {
   expect_failures = [var.networks]
 }
 
-run "refuses_a_snapshot_on_a_testnet" {
+run "a_testnet_snapshot_replaces_the_prefix" {
   command = plan
   variables {
-    networks = { yb-fast = { profile = "fast", snapshot = { base_url = "https://snapshots.example.org/main-insight/3100949/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "ycash6-main-3100949-full-insight.tar.gz", height = 3100949 } } }
+    rpc_serve_clients = { x402 = "fastnet-x402:abcdefghijklmnopqrstuvwxyz0123" }
+    networks = {
+      yb-fast = {
+        profile   = "fast"
+        insight   = true
+        zmq       = 28332
+        rpc_serve = { cidrs = ["10.79.0.0/16"], zmq = true }
+        snapshot  = { base_url = "https://snapshots.example.org/testnet-yb-fast-insight/540000/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "ycash6-testnet-yb-fast-540000-full-insight.tar.gz", height = 540000 }
+        yugen = {
+          tools_image = "ghcr.io/example/yugen-bundler@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          bplan       = { base_url = "https://example.org/yugen-bplan-v1/", sums_sha256 = "2222222222222222222222222222222222222222222222222222222222222222" }
+        }
+      }
+      yb-slow = { profile = "slow" }
+    }
+  }
+  assert {
+    condition     = jsondecode(base64decode(output.network_configs["yb-fast"])).prefix == null && jsondecode(base64decode(output.network_configs["yb-fast"])).snapshot.height == 540000 && jsondecode(base64decode(output.network_configs["yb-slow"])).prefix != null
+    error_message = "a testnet network with a snapshot has no prefix; the others keep theirs"
+  }
+  assert {
+    condition     = jsondecode(base64decode(output.network_configs["yb-fast"])).insight && jsondecode(base64decode(output.network_configs["yb-fast"])).zmq_port == 28332
+    error_message = "the shared Yugen node with the indexes and ZMQ"
+  }
+}
+
+run "refuses_a_snapshot_on_a_remote_node" {
+  command = plan
+  variables {
+    node_remote_auth = "fastnet-x402:abcdefghijklmnopqrstuvwxyz0123"
+    networks         = { yb-fast = { profile = "fast", node_remote = { host = "10.82.0.10", relay_image = "docker.io/envoyproxy/envoy@sha256:7777777777777777777777777777777777777777777777777777777777777777" }, snapshot = { base_url = "https://snapshots.example.org/testnet-yb-fast-insight/540000/", sums_sha256 = "5f866db5db89c7c706d978b8d20cae673bb16634b49fdaa80f234af8fae40dd5", tarball = "x.tar.gz", height = 540000 } } }
   }
   expect_failures = [var.networks]
 }
